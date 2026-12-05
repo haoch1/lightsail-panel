@@ -3,6 +3,7 @@ import { Agent, request } from "node:https";
 import { z } from "zod";
 import { auditActionLabel } from "../shared/audit-actions.ts";
 import { trafficRange } from "../shared/traffic.mjs";
+import { canonicalStoredKey } from "./resource-snapshots.mjs";
 import {
   defaultNotifications,
   formatNotification,
@@ -11,6 +12,7 @@ import {
 } from "../shared/notifications.ts";
 
 const types = notificationChoices.map((item) => item.value);
+const sendTimeoutMs = 15_000;
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 const clip = (value, length = 1000) =>
   Array.from(String(value || ""))
@@ -67,6 +69,7 @@ export const notificationInput = z
       .url()
       .max(2048)
       .refine((v) => {
+        if (!URL.canParse(v)) return false;
         const u = new URL(v);
         return (
           u.protocol === "https:" &&
@@ -127,7 +130,7 @@ export function sendTelegram(settings, message, signal) {
       {
         method: "POST",
         agent,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(sendTimeoutMs)]),
         headers: {
           "content-type": "application/json",
           "content-length": Buffer.byteLength(payload),
@@ -177,7 +180,21 @@ export class Notifications {
       CREATE INDEX IF NOT EXISTS notification_outbox_at ON notification_outbox(at DESC);
       CREATE INDEX IF NOT EXISTS notification_outbox_status ON notification_outbox(json_extract(body, '$.status'));
       CREATE TABLE IF NOT EXISTS notification_state(key TEXT PRIMARY KEY,at INTEGER NOT NULL,body TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS notification_state_at ON notification_state(at DESC);`);
+      CREATE INDEX IF NOT EXISTS notification_state_chronological ON notification_state(at);
+      DROP INDEX IF EXISTS notification_state_at;
+      CREATE TRIGGER IF NOT EXISTS notification_state_retention AFTER INSERT ON notification_state
+        WHEN (SELECT count(*) FROM notification_state)>5000 BEGIN
+          DELETE FROM notification_state WHERE rowid=(SELECT rowid FROM notification_state ORDER BY at,rowid LIMIT 1);
+        END;`);
+    const changes = [];
+    for (const { key } of store
+      .prepare("SELECT key FROM notification_state WHERE key GLOB 'snapshot:*'")
+      .all()) {
+      const canonical = canonicalStoredKey(key.slice(9));
+      const next = canonical && "snapshot:" + canonical;
+      if (key !== next) changes.push([key, next]);
+    }
+    if (changes.length) store.rekeySnapshots(changes, true);
     this.listener = (type, data) => {
       if (this.closed) return;
       // Notification failures must not change the outcome of AWS operations.
@@ -230,7 +247,7 @@ export class Notifications {
       );
     this.store.config("telegram-settings", { ...plain, encryptedToken });
     const current = this.settings(true);
-    for (const row of this.store.db
+    for (const row of this.store
       .prepare(
         "SELECT body FROM notification_outbox WHERE json_extract(body,'$.status')='queued'",
       )
@@ -263,27 +280,31 @@ export class Notifications {
   }
   state(key, value) {
     if (value !== undefined) {
-      this.store.db
-        .prepare("INSERT OR REPLACE INTO notification_state VALUES(?,?,?)")
+      this.store
+        .prepare(
+          `INSERT INTO notification_state VALUES(?,?,?)
+        ON CONFLICT(key) DO UPDATE SET at=excluded.at,body=excluded.body`,
+        )
         .run(key, this.now(), JSON.stringify(value));
-      this.store.db.exec(
-        "DELETE FROM notification_state WHERE key IN (SELECT key FROM notification_state ORDER BY at DESC LIMIT -1 OFFSET 5000)",
-      );
       return value;
     }
-    const row = this.store.db
+    const row = this.store
       .prepare("SELECT body FROM notification_state WHERE key=?")
       .get(key);
     return row ? JSON.parse(row.body) : undefined;
   }
-  put(item) {
-    this.store.db
-      .prepare("INSERT OR REPLACE INTO notification_outbox VALUES(?,?,?)")
-      .run(item.id, Date.parse(item.at), JSON.stringify(item));
-    this.store.emit("notifications");
+  put(item, insertOnly = false) {
+    const sql = insertOnly
+      ? "INSERT OR IGNORE INTO notification_outbox VALUES(?,?,?)"
+      : "INSERT OR REPLACE INTO notification_outbox VALUES(?,?,?)";
+    const changed = this.store
+      .prepare(sql)
+      .run(item.id, Date.parse(item.at), JSON.stringify(item)).changes;
+    if (changed) this.store.emit("notifications");
+    return !!changed;
   }
   records(limit = 20) {
-    return this.store.db
+    return this.store
       .prepare(
         "SELECT body FROM notification_outbox ORDER BY at DESC,rowid DESC LIMIT ?",
       )
@@ -293,50 +314,67 @@ export class Notifications {
         return item;
       });
   }
-  enqueue(type, key, title, message, { test = false, usage, region } = {}) {
-    const n = this.settings(true);
+  enqueue(
+    type,
+    key,
+    title,
+    message,
+    { test = false, usage, region, settings: n = this.settings(true) } = {},
+  ) {
     if (!this.ready(n) || (!test && !n.events.includes(type))) return false;
     const destination = this.destination(n);
     const id = hash(key + ":" + destination);
     if (
-      this.store.db
-        .prepare("SELECT 1 FROM notification_outbox WHERE id=?")
-        .get(id)
+      this.store.prepare("SELECT 1 FROM notification_outbox WHERE id=?").get(id)
     )
       return false;
     this.store.db.exec(
       "DELETE FROM notification_outbox WHERE id IN (SELECT id FROM notification_outbox WHERE json_extract(body,'$.status')<>'queued' ORDER BY at DESC LIMIT -1 OFFSET 200)",
     );
     if (
-      this.store.db
+      this.store
         .prepare(
           "SELECT count(*) AS n FROM notification_outbox WHERE json_extract(body,'$.status')='queued'",
         )
         .get().n >= 500
     )
       return false;
-    this.put({
-      id,
-      at: new Date(this.now()).toISOString(),
-      type,
-      title: clip(title, 100),
-      message: clip(message, 3000),
-      ...(usage && { usage }),
-      ...(region && { region }),
-      destination,
-      status: "queued",
-      attempts: 0,
-      nextAt: this.now(),
-    });
-    this.kick();
-    return true;
+    const inserted = this.put(
+      {
+        id,
+        at: new Date(this.now()).toISOString(),
+        type,
+        title: clip(title, 100),
+        message: clip(message, 3000),
+        ...(usage && { usage }),
+        ...(region && { region }),
+        destination,
+        status: "queued",
+        attempts: 0,
+        nextAt: this.now(),
+      },
+      true,
+    );
+    if (inserted) this.kick();
+    return inserted;
   }
   audit(row) {
     if (!["success", "failed"].includes(row.status)) return;
     const autoStop = row.action === "traffic-auto-stop";
+    const autoStart = row.action === "traffic-auto-start";
     const monitor = row.action === "traffic-auto-stop-check";
-    if (!autoStop && !monitor && !resourceActions.has(row.action)) return;
-    const tracked = this.store.db
+    if (!autoStop && !autoStart && !monitor && !resourceActions.has(row.action))
+      return;
+    const type = monitor
+      ? "monitor-error"
+      : autoStop || autoStart
+        ? "traffic-stop"
+        : row.status === "failed"
+          ? "operation-failed"
+          : "operation-success";
+    const settings = this.settings(true);
+    if (!this.ready(settings) || !settings.events.includes(type)) return;
+    const tracked = this.store
       .prepare(
         "SELECT body FROM launch_network WHERE json_extract(body,'$.auditId')=? LIMIT 1",
       )
@@ -344,7 +382,7 @@ export class Notifications {
     let region = tracked && JSON.parse(tracked.body).region;
     if (!region && row.target && !row.action.startsWith("static-ip-")) {
       const regions = new Set();
-      const rows = this.store.db
+      const rows = this.store
         .prepare(
           "SELECT key, value FROM resource_snapshots WHERE account_id=? AND key LIKE '/instances?%'",
         )
@@ -365,33 +403,37 @@ export class Notifications {
       }
       if (regions.size === 1) region = [...regions][0];
     }
-    const rules = autoStop
-      ? this.store
-          .trafficLimits()
-          .filter(
-            (rule) =>
-              rule.accountId === row.account &&
-              rule.id === row.target &&
-              (!region || rule.region === region),
-          )
-      : [];
+    const rules =
+      autoStop || autoStart
+        ? this.store
+            .trafficLimits()
+            .filter(
+              (rule) =>
+                rule.accountId === row.account &&
+                rule.id === row.target &&
+                (!region || rule.region === region),
+            )
+        : [];
     const rule = rules.length === 1 ? rules[0] : undefined;
     region ||= rule?.region;
     this.enqueue(
-      monitor
-        ? "monitor-error"
-        : autoStop
-          ? "traffic-stop"
-          : row.status === "failed"
-            ? "operation-failed"
-            : "operation-success",
+      type,
       "audit:" + row.id,
-      (autoStop ? "流量保护关机" : auditActionLabel(row.action)) +
+      (autoStop
+        ? "流量保护关机"
+        : autoStart
+          ? "流量恢复自动开机"
+          : auditActionLabel(row.action)) +
         (row.status === "failed" ? "失败" : "成功"),
       `目标：${row.target || "—"}\n${autoStop && row.status === "success" && rule ? `阈值 ${rule.thresholdPercent}%` : row.detail || ""}`,
       {
         region,
-        usage: rule && { used: rule.usedBytes, total: rule.allowanceBytes },
+        settings,
+        // The previous month's stop usage is not current-month usage after a restart.
+        usage:
+          autoStop && rule
+            ? { used: rule.usedBytes, total: rule.allowanceBytes }
+            : undefined,
       },
     );
   }
@@ -622,26 +664,40 @@ export class Notifications {
     });
   }
   start() {
-    if (this.timer) return;
+    if (this.closed || this.draining || this.timer) return;
     this.timer = setInterval(() => this.kick(), 2000);
     this.timer.unref();
     this.kick();
   }
+  drain() {
+    this.draining = true;
+    clearInterval(this.timer);
+    if (this.running) {
+      this.drainCompletion ??= Promise.withResolvers();
+      return this.drainCompletion.promise;
+    }
+  }
   async tick() {
-    if (this.closed || this.running) return;
+    if (this.closed || this.draining || this.running) return;
     this.running = true;
     try {
       if (!this.reportCheckedAt || this.now() - this.reportCheckedAt >= 60000) {
         this.reportCheckedAt = this.now();
         this.daily();
       }
-      const rows = this.store.db
+      const rows = this.store
         .prepare(
-          "SELECT body FROM notification_outbox WHERE json_extract(body,'$.status')='queued' AND json_extract(body,'$.nextAt')<=? ORDER BY at,rowid LIMIT 3",
+          "SELECT id FROM notification_outbox WHERE json_extract(body,'$.status')='queued' AND json_extract(body,'$.nextAt')<=? ORDER BY at,rowid LIMIT 3",
         )
         .all(this.now());
-      for (const row of rows) {
-        if (this.closed) return;
+      for (const { id } of rows) {
+        if (this.closed || this.draining) return;
+        const row = this.store
+          .prepare(
+            "SELECT body FROM notification_outbox WHERE id=? AND json_extract(body,'$.status')='queued'",
+          )
+          .get(id);
+        if (!row) continue;
         const item = JSON.parse(row.body);
         if (this.now() - Date.parse(item.at) > 86400000) {
           this.put({
@@ -665,28 +721,32 @@ export class Notifications {
           continue;
         }
         if (this.now() < (this.store.config("telegram-retry-at") || 0)) break;
-        if (this.now() < item.nextAt) continue;
+        const now = this.now();
+        if (now < item.nextAt) continue;
+        // Claim this exact queued revision before sending. A crashed worker's
+        // lease expires after the transport deadline so another can retry.
+        const leaseUntil = now + 2 * sendTimeoutMs;
+        const claimed = this.store
+          .prepare(
+            "UPDATE notification_outbox SET body=json_set(body,'$.nextAt',?) WHERE id=? AND body=?",
+          )
+          .run(leaseUntil, id, row.body).changes;
+        if (!claimed) continue;
         try {
           await this.send(
             n,
             formatNotification(item, true, n.timezone),
             this.abort.signal,
           );
-          if (this.closed) return;
-          this.put({
-            ...item,
-            status: "sent",
-            attempts: item.attempts + 1,
-            sentAt: new Date(this.now()).toISOString(),
-            error: undefined,
-          });
-          this.store.audit({
-            action: "notification-sent",
-            target: item.title,
-            detail: "Telegram 通知已发送",
-          });
         } catch (e) {
           if (this.closed) return;
+          // Settings changes can cancel a queued item while the send is in flight.
+          const row = this.store
+            .prepare(
+              "SELECT json_extract(body,'$.status') AS status FROM notification_outbox WHERE id=?",
+            )
+            .get(item.id);
+          if (row?.status !== "queued") continue;
           const attempts = item.attempts + 1;
           const retryAt = e.retryAfter ? this.now() + e.retryAfter * 1000 : 0;
           if (retryAt) this.store.config("telegram-retry-at", retryAt);
@@ -708,10 +768,25 @@ export class Notifications {
             status: "failed",
             detail: `${error}；${failed ? "已停止重试" : "等待自动重试"}`,
           });
+          continue;
         }
+        if (this.closed) return;
+        this.put({
+          ...item,
+          status: "sent",
+          attempts: item.attempts + 1,
+          sentAt: new Date(this.now()).toISOString(),
+          error: undefined,
+        });
+        this.store.audit({
+          action: "notification-sent",
+          target: item.title,
+          detail: "Telegram 通知已发送",
+        });
       }
     } finally {
       this.running = false;
+      this.drainCompletion?.resolve();
     }
   }
 }

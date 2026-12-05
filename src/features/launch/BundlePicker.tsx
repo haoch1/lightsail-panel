@@ -8,17 +8,23 @@ type Props = {
   value: string;
   onChange: (value: string) => void;
   loading?: boolean;
+  id?: string;
+  "aria-describedby"?: string;
 };
 
-export default function BundlePicker({
+function BundlePicker({
   bundles,
   value,
   onChange,
   loading,
+  id,
+  "aria-describedby": ariaDescribedBy,
 }: Props) {
   if (loading) return <ControlSkeleton label="正在读取实例套餐" />;
   return (
     <Select
+      id={id}
+      aria-describedby={ariaDescribedBy}
       searchable
       aria-label="实例套餐"
       required
@@ -40,3 +46,7 @@ export default function BundlePicker({
     </Select>
   );
 }
+
+BundlePicker.acceptsFieldProps = true;
+
+export default BundlePicker;

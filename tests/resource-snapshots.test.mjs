@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { Store } from "../server/store.mjs";
 import {
   ResourceSnapshots,
@@ -12,8 +12,7 @@ import { createApp } from "../server/app.mjs";
 import { trafficRange } from "../shared/traffic.mjs";
 
 function fixture(t) {
-  const root = resolve("../aws-panel-reference");
-  mkdirSync(root, { recursive: true });
+  const root = import.meta.dirname;
   const dir = mkdtempSync(join(root, "snapshots-"));
   const store = new Store(dir);
   const stores = [store];
@@ -82,14 +81,10 @@ test("entry hydration reads bounded authorized snapshots without AWS, excludes o
     ),
   );
   assert.ok(
-    cache
-      .initial("/launch")
-      .some(([key]) => key.startsWith("/catalog?")),
+    cache.initial("/launch").some(([key]) => key.startsWith("/catalog?")),
   );
   assert.ok(
-    cache
-      .initial("/traffic")
-      .some(([key]) => key.startsWith("/traffic?")),
+    cache.initial("/traffic").some(([key]) => key.startsWith("/traffic?")),
   );
   const bytes = Buffer.byteLength(JSON.stringify(rows[0]));
   assert.equal(cache.initial("/instances", bytes).length, 1);
@@ -214,6 +209,39 @@ test("background collection discovers all regions, warms prices and traffic with
   assert.ok(store.snapshots().some((s) => s.key.startsWith("/traffic?")));
 });
 
+test("a preferred-region cleanup failure is observed while other region discovery is pending", async (t) => {
+  const { store, account } = fixture(t);
+  const regions = Promise.withResolvers();
+  const cleanup = Promise.withResolvers();
+  const scans = [];
+  const cache = new ResourceSnapshots(store, {
+    regions: () => regions.promise,
+    scan: async (_ids, _service, region) => {
+      scans.push(region);
+      return { items: [], errors: [] };
+    },
+    bundles: async () => ({ types: [] }),
+  });
+  cache.entries.set(
+    snapshotKey("/ports", {
+      accountId: account.id,
+      region: account.region,
+      id: "gone",
+    }),
+    { value: { items: [] }, expires: Infinity },
+  );
+  store.deleteSnapshot = () => {
+    cleanup.resolve();
+    throw Error("database busy");
+  };
+  const running = cache.collect();
+  await cleanup.promise;
+  await new Promise(setImmediate);
+  regions.resolve([{ id: "other" }]);
+  await running;
+  assert.deepEqual(scans, [account.region, "other"]);
+});
+
 test("a slow discovery region does not prevent the next collection deadline from refreshing known instances and traffic", async (t) => {
   const { store, account } = fixture(t);
   let now = Date.parse("2026-10-12T10:42:00Z"),
@@ -304,6 +332,49 @@ test("traffic snapshots are isolated by timezone and replaced when the calendar 
   assert.equal((await cache.read(req, loader)).totals.combined, 2);
 });
 
+test("a traffic read that crosses midnight refreshes the new period before publishing", async (t) => {
+  const { store, account } = fixture(t);
+  let now = Date.parse("2026-10-31T15:59:59Z");
+  const cache = new ResourceSnapshots(store, {}, { now: () => now });
+  const key = snapshotKey("/traffic", {
+    accountId: account.id,
+    region: account.region,
+    id: "web",
+    range: "month",
+    utcOffsetMinutes: "480",
+  });
+  let calls = 0;
+  const result = await cache.load(key, () => {
+    const start = trafficRange("month", new Date(now), 480).start.toISOString();
+    now += 2000;
+    return { start, totals: { combined: ++calls } };
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.start, "2026-10-31T16:00:00.000Z");
+  assert.equal(store.snapshots()[0].value.start, result.start);
+});
+
+test("snapshot capacity evicts the oldest settled read and bounds an entirely pending queue", async (t) => {
+  const { store, account } = fixture(t);
+  const cache = new ResourceSnapshots(store, {});
+  for (let n = 5000; n >= 1; n--)
+    cache.entries.set("saved-" + n, { at: n, pending: n === 1 });
+  const key = snapshotKey("/instances", {
+    accountId: account.id,
+    region: account.region,
+  });
+  await cache.load(key, () => ({ items: [] }));
+  assert.equal(cache.entries.size, 5000);
+  assert.ok(cache.entries.has("saved-1"));
+  assert.ok(!cache.entries.has("saved-2"));
+  for (const entry of cache.entries.values()) entry.pending = true;
+  const busy = snapshotKey("/regions", { accountId: account.id });
+  await assert.rejects(
+    cache.load(busy, () => assert.fail()),
+    { status: 503 },
+  );
+});
+
 test("mutation invalidation detaches obsolete requests and removed accounts cannot reappear on disk", async (t) => {
   const { store, account } = fixture(t);
   const cache = new ResourceSnapshots(store, {
@@ -326,7 +397,9 @@ test("mutation invalidation detaches obsolete requests and removed accounts cann
   cache.invalidate((k) => k === "/api" + key);
   await cache.entries.get(key).pending;
   held.resolve();
-  await old;
+  const settled = await old;
+  assert.deepEqual(settled.items, ["updated"]);
+  assert.equal(settled.snapshotRefreshing, false);
   assert.deepEqual(store.snapshots()[0].value.items, ["updated"]);
   const pending = deferred();
   const late = cache.load(
@@ -340,8 +413,102 @@ test("mutation invalidation detaches obsolete requests and removed accounts cann
   store.deleteAccount(account.id);
   cache.accountsChanged();
   pending.resolve();
-  await late;
+  await assert.rejects(late, { status: 404 });
   assert.deepEqual(store.snapshots(), []);
+});
+
+test("adding an account invalidates persisted aggregate membership before restart", (t) => {
+  const { store, account } = fixture(t);
+  const all = snapshotKey("/instances", { accountId: "all", region: "all" });
+  const scoped = snapshotKey("/instances", {
+    accountId: account.id,
+    region: "all",
+  });
+  for (const [key, id] of [
+    [all, "all"],
+    [scoped, account.id],
+  ]) {
+    store.saveSnapshot(key, id, 1, 2, { items: [] });
+  }
+  store.saveAccount({ name: "New", region: "us-east-1" }, {});
+  const cache = new ResourceSnapshots(store, {});
+  assert.deepEqual([...cache.entries.keys()], [scoped]);
+  store.saveAccount(
+    { name: "Replacement", region: "us-west-1" },
+    {},
+    account.id,
+  );
+  cache.accountsChanged(account.id);
+  assert.deepEqual([...cache.entries.keys()], []);
+  assert.deepEqual(store.snapshots(), []);
+});
+
+test("resource keys only retain route inputs and migrate the freshest legacy alias", async (t) => {
+  const { store, account } = fixture(t);
+  const base = {
+    accountId: account.id,
+    password: "obsolete-sensitive-query",
+    region: "us-east-1",
+  };
+  for (const path of ["/bundles", "/catalog", "/static-ips"]) {
+    assert.equal(
+      snapshotKey(path, { accountId: account.id }),
+      snapshotKey(path, base),
+    );
+  }
+  assert.equal(
+    snapshotKey("/regions", base),
+    snapshotKey("/regions", { accountId: account.id }),
+  );
+  assert.equal(
+    snapshotKey("/traffic", { ...base, id: "web", utcOffsetMinutes: "+008" }),
+    snapshotKey("/traffic", {
+      accountId: account.id,
+      id: "web",
+      region: base.region,
+      range: "month",
+      utcOffsetMinutes: 8,
+    }),
+  );
+  const canonical = snapshotKey("/catalog", base);
+  const legacy =
+    "/catalog?accountId=" +
+    account.id +
+    "&password=" +
+    base.password +
+    "&service=lightsail";
+  store.saveSnapshot(canonical, account.id, 1, 2, { types: ["older"] });
+  store.saveSnapshot(legacy, account.id, 3, 4, { types: ["newer"] });
+  store.saveSnapshot(
+    "/unknown?accountId=" + account.id + "&debug=private",
+    account.id,
+    5,
+    6,
+    {},
+  );
+  const regions = [];
+  const cache = new ResourceSnapshots(store, {
+    catalog: async (_account, _service, region) => {
+      regions.push(region);
+      return { types: [] };
+    },
+  });
+  assert.deepEqual(
+    store.snapshots().map((row) => row.key),
+    [canonical],
+  );
+  assert.deepEqual(cache.entries.get(canonical).value.types, ["newer"]);
+  await cache.load(canonical);
+  assert.deepEqual(regions, ["us-east-1"]);
+  const events = [];
+  store.onEvent.add((type) => events.push(type));
+  await cache.read(
+    { path: "/api/catalog", query: { ...base, refresh: "1" } },
+    () => ({ types: [] }),
+  );
+  assert.deepEqual(events, ["snapshot:" + encodeURIComponent(canonical)]);
+  assert.ok(!JSON.stringify(cache.initial("/launch")).includes(base.password));
+  assert.ok(!JSON.stringify(store.snapshots()).includes(base.password));
 });
 
 test("bundle-only price queries call GetBundles without GetBlueprints or GetRegions", async (t) => {

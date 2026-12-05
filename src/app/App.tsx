@@ -18,10 +18,18 @@ import {
   X,
 } from "lucide-react";
 import { BrandMark } from "../components/ui/BrandMark";
-import { lazy, Suspense, useEffect, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+} from "react";
 import type { Account, Region, ToastFn } from "../../shared/types";
 import { ErrorBox } from "../components/ui";
-import Audit from "../features/audit/Audit";
 import Auth from "../features/auth/Auth";
 import Instances from "../features/instances/Instances";
 import { api, isDemo, setCsrf } from "../lib/api";
@@ -30,11 +38,15 @@ import { ThemeControl } from "./theme";
 import { useResourceUpdates } from "../hooks/useResourceUpdates";
 import { bootstrap } from "../lib/bootstrap";
 import PageLoading from "../components/ui/PageLoading";
+
+const Audit = lazy(() => import("../features/audit/Audit"));
 const Settings = lazy(() => import("../features/settings/Settings"));
 const Firewall = lazy(() => import("../features/firewall/Firewall"));
 const Launch = lazy(() => import("../features/launch/Launch"));
 const TrafficPage = lazy(() => import("../features/monitoring/TrafficPage"));
 const StaticIps = lazy(() => import("../features/networking/StaticIps"));
+
+const EMPTY_ACCOUNTS: Account[] = [];
 
 const nav = [
   { path: "/instances", label: "实例管理", icon: Server },
@@ -50,6 +62,17 @@ const validPath = (path: string) =>
 const initialPath = validPath(location.pathname);
 if (initialPath !== location.pathname || location.hash)
   history.replaceState(null, "", initialPath + location.search);
+
+function isPlainPrimaryClick(event: MouseEvent<HTMLAnchorElement>) {
+  return (
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey
+  );
+}
+
 export default function App() {
   const demo = isDemo();
   const [auth, setAuth] = useState<{
@@ -73,42 +96,82 @@ export default function App() {
   const [notices, setNotices] = useState<
     { id: number; message: string; type: string }[]
   >([]);
+  const noticeTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  const authEpoch = useRef(0);
   const [authError, setAuthError] = useState("");
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState("");
   useResourceUpdates(!!auth?.authenticated && !loggingOut, demo);
-  const toast: ToastFn = (message, type = "success") => {
+
+  useEffect(
+    () => () => {
+      for (const timer of noticeTimers.current.values()) clearTimeout(timer);
+      noticeTimers.current.clear();
+    },
+    [],
+  );
+
+  const dismissNotice = useCallback((id: number) => {
+    const timer = noticeTimers.current.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      noticeTimers.current.delete(id);
+    }
+    setNotices((current) => current.filter((x) => x.id !== id));
+  }, []);
+
+  const toast: ToastFn = useCallback((message, type = "success") => {
     const id = Date.now() + Math.random();
-    setNotices((n) => [...n.slice(-3), { id, message, type }]);
-    setTimeout(() => setNotices((n) => n.filter((x) => x.id !== id)), 5000);
-  };
+    setNotices((current) => {
+      const next = [...current.slice(-3), { id, message, type }];
+      if (current.length >= 4) {
+        const dropped = current[0];
+        const droppedTimer = noticeTimers.current.get(dropped.id);
+        if (droppedTimer !== undefined) {
+          clearTimeout(droppedTimer);
+          noticeTimers.current.delete(dropped.id);
+        }
+      }
+      return next;
+    });
+    const timer = setTimeout(() => {
+      noticeTimers.current.delete(id);
+      setNotices((current) => current.filter((x) => x.id !== id));
+    }, 5000);
+    noticeTimers.current.set(id, timer);
+  }, []);
+
   const accountData = useApi<{ items: Account[] }>(
     auth?.authenticated ? "/accounts" : null,
   );
-  const accounts = accountData.data?.items || [];
+  const accounts = accountData.data?.items ?? EMPTY_ACCOUNTS;
   const selected = accounts[0];
   const regionData = useApi<{ items: Region[] }>(
     selected && path === "/launch"
       ? `/regions?accountId=${selected.id}&service=lightsail`
       : null,
   );
-  const regions = regionData.data?.items || awsRegionOptions;
+  const regions = regionData.data?.items ?? awsRegionOptions;
+
   useEffect(() => {
     if (demo || bootstrap) return;
-    let active = true;
-    api("/auth")
+    const epoch = ++authEpoch.current;
+    const controller = new AbortController();
+    api("/auth", undefined, undefined, { signal: controller.signal })
       .then((a) => {
-        if (!active) return;
+        if (controller.signal.aborted || authEpoch.current !== epoch) return;
         setCsrf(a.csrf || "");
         setAuth(a);
       })
       .catch((e) => {
-        if (active) setAuthError(e.message);
+        if (controller.signal.aborted || authEpoch.current !== epoch) return;
+        setAuthError((e as Error).message);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [demo]);
+
   useEffect(() => {
     const listener = () => {
       setPath(validPath(location.pathname));
@@ -117,37 +180,69 @@ export default function App() {
     window.addEventListener("popstate", listener);
     return () => window.removeEventListener("popstate", listener);
   }, []);
+
   useEffect(() => {
-    const expired = () => setAuth({ initialized: true, authenticated: false });
+    const expired = () => {
+      authEpoch.current++;
+      setAuth({ initialized: true, authenticated: false });
+    };
     window.addEventListener("panel:unauthorized", expired);
     return () => window.removeEventListener("panel:unauthorized", expired);
   }, []);
-  function navigate(next: string) {
-    if (path !== next)
-      history.pushState(null, "", next + (demo ? "?demo=1" : ""));
-    setPath(next);
-    setMobile(false);
-    window.scrollTo(0, 0);
-  }
+
+  const navigate = useCallback(
+    (next: string) => {
+      if (location.pathname !== next)
+        history.pushState(null, "", next + (demo ? "?demo=1" : ""));
+      setPath(next);
+      setMobile(false);
+      window.scrollTo(0, 0);
+    },
+    [demo],
+  );
+
+  const openAccounts = useCallback(() => navigate("/settings"), [navigate]);
+
+  const panelValue = useMemo(
+    () => ({
+      accounts,
+      accountId,
+      region,
+      regions,
+      toast,
+      navigate,
+      refreshAccounts: accountData.refresh,
+      openAccounts,
+      demo,
+    }),
+    [
+      accounts,
+      regions,
+      toast,
+      navigate,
+      accountData.refresh,
+      openAccounts,
+      demo,
+    ],
+  );
+
   if (auth && !auth.authenticated)
     return (
       <Auth
         initialized={auth.initialized}
         onDone={(expires) => {
+          authEpoch.current++;
           setAuth({ initialized: true, authenticated: true, expires });
           accountData.refresh();
         }}
       />
     );
+
   let page;
   const entering = !auth || (!accountData.data && !accountData.error);
   const current = nav.find((n) => n.path === path)!;
   const placeholder = (
-    <PageLoading
-      path={path}
-      title={current.label}
-      icon={<current.icon size={20} />}
-    />
+    <PageLoading path={path} title={current.label} icon={current.icon} />
   );
   if (entering) {
     page = authError ? (
@@ -170,26 +265,16 @@ export default function App() {
       />
     );
   else page = <Instances />;
+
   return (
-    <PanelContext.Provider
-      value={{
-        accounts,
-        accountId,
-        region,
-        regions,
-        toast,
-        navigate,
-        refreshAccounts: accountData.refresh,
-        openAccounts: () => navigate("/settings"),
-        demo,
-      }}
-    >
+    <PanelContext.Provider value={panelValue}>
       <div className="shell">
         <Sidebar open={mobile} onOpenChange={setMobile} id="panel-navigation">
           <a
             className="brand"
             href={"/instances" + (demo ? "?demo=1" : "")}
             onClick={(e) => {
+              if (!isPlainPrimaryClick(e)) return;
               e.preventDefault();
               navigate("/instances");
             }}
@@ -200,25 +285,27 @@ export default function App() {
             </span>
           </a>
           <button
+            type="button"
             className="icon-button sidebar-close"
             aria-label="关闭导航"
             onClick={() => setMobile(false)}
           >
-            <X size={18} />
+            <X size={18} aria-hidden="true" />
           </button>
           <nav className="side-nav" aria-label="主导航">
             {nav.map((n) => (
               <a
                 key={n.path}
-                className={"nav-item " + (path === n.path ? "active" : "")}
+                className={"nav-item" + (path === n.path ? " active" : "")}
                 href={n.path + (demo ? "?demo=1" : "")}
                 aria-current={path === n.path ? "page" : undefined}
                 onClick={(e) => {
+                  if (!isPlainPrimaryClick(e)) return;
                   e.preventDefault();
                   navigate(n.path);
                 }}
               >
-                <n.icon size={16} />
+                <n.icon size={16} aria-hidden="true" />
                 <span>{n.label}</span>
               </a>
             ))}
@@ -248,7 +335,7 @@ export default function App() {
                   }
                 }}
               >
-                <LogOut size={15} />
+                <LogOut size={15} aria-hidden="true" />
                 <span>
                   {loggingOut
                     ? "正在退出"
@@ -264,25 +351,24 @@ export default function App() {
           <header className="topbar">
             <div className="topbar-left">
               <button
+                type="button"
                 className="icon-button mobile-menu"
                 aria-label="打开导航"
                 aria-expanded={mobile}
                 aria-controls="panel-navigation"
                 onClick={() => setMobile(true)}
               >
-                <Menu size={20} />
+                <Menu size={20} aria-hidden="true" />
               </button>
               <nav className="breadcrumb" aria-label="当前位置">
                 <span>控制台</span>
-                <ChevronRight size={12} />
-                <strong>{nav.find((n) => n.path === path)?.label}</strong>
+                <ChevronRight size={12} aria-hidden="true" />
+                <strong>{current.label}</strong>
               </nav>
-              <span className="mobile-page-title">
-                {nav.find((n) => n.path === path)?.label}
-              </span>
+              <span className="mobile-page-title">{current.label}</span>
             </div>
             {demo && (
-              <div className="top-right">
+              <div className="topbar-actions">
                 <span
                   className="demo-indicator"
                   title="所有数据和操作均为本地示例"
@@ -290,7 +376,7 @@ export default function App() {
                   演示模式
                 </span>
                 <a className="demo-exit" href="/">
-                  退出演示 <ArrowUpRight size={13} />
+                  退出演示 <ArrowUpRight size={13} aria-hidden="true" />
                 </a>
               </div>
             )}
@@ -301,13 +387,13 @@ export default function App() {
                 message={accountData.error}
                 retry={accountData.refresh}
               />
-            )}{" "}
+            )}
             {regionData.error && (
               <ErrorBox
                 message={"区域查询失败：" + regionData.error}
                 retry={regionData.refresh}
               />
-            )}{" "}
+            )}
             <Suspense fallback={placeholder}>{page}</Suspense>
           </main>
         </div>
@@ -315,19 +401,18 @@ export default function App() {
           {notices.map((n) => (
             <div key={n.id} className={"toast " + n.type}>
               {n.type === "error" ? (
-                <CircleAlert size={17} />
+                <CircleAlert size={17} aria-hidden="true" />
               ) : (
-                <CircleCheck size={17} />
+                <CircleCheck size={17} aria-hidden="true" />
               )}
               <span>{n.message}</span>
               <button
+                type="button"
                 className="icon-button"
                 aria-label="关闭通知"
-                onClick={() =>
-                  setNotices((a) => a.filter((x) => x.id !== n.id))
-                }
+                onClick={() => dismissNotice(n.id)}
               >
-                <X size={14} />
+                <X size={14} aria-hidden="true" />
               </button>
             </div>
           ))}

@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import {
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
 } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { join, sep } from "node:path";
 import test from "node:test";
 import { AwsGateway } from "../server/aws.mjs";
 import { Store } from "../server/store.mjs";
@@ -15,8 +14,7 @@ import { buildPortRule, toggleSource } from "../src/features/firewall/model.ts";
 import { bytes, count, duration, percent } from "../src/lib/format.ts";
 import { ResourceCache } from "../src/lib/resource-cache.ts";
 
-const root = resolve("../aws-panel-reference");
-mkdirSync(root, { recursive: true });
+const root = import.meta.dirname;
 const target = {
   accountId: "test-account",
   service: "lightsail",

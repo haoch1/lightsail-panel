@@ -1,14 +1,22 @@
 export async function mapLimit(items, limit, fn) {
   const result = new Array(items.length);
   let next = 0;
+  let failed = false,
+    failure;
   await Promise.all(
     Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (next < items.length) {
+      while (!failed && next < items.length) {
         const index = next++;
-        result[index] = await fn(items[index], index);
+        try {
+          result[index] = await fn(items[index], index);
+        } catch (e) {
+          if (!failed) failure = e;
+          failed = true;
+        }
       }
     }),
   );
+  if (failed) throw failure;
   return result;
 }
 
@@ -37,12 +45,15 @@ export function error(message, status = 400) {
 }
 
 export function scrubError(e) {
-  let text = e?.message || "AWS 请求失败";
-  text = text
+  const text = String(e?.message || "AWS 请求失败");
+  return `${e?.name && e.name !== "Error" ? e.name + ": " : ""}${text}`
+    .replace(
+      /-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g,
+      "[REDACTED]",
+    )
     .replace(/(?:AKIA|ASIA)[A-Z0-9]{16}/g, "[REDACTED]")
     .replace(
-      /(TokenValue|secretAccessKey|sessionToken)[=: ]+[^ ,\n]+/gi,
-      "$1=[REDACTED]",
+      /(\b(?:TokenValue|secretAccessKey|sessionToken|privateKeyBase64|telegramToken|password)["']?(?:\s*[:=]\s*|\s+))(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}]+)/gi,
+      "$1[REDACTED]",
     );
-  return `${e?.name && e.name !== "Error" ? e.name + ": " : ""}${text}`;
 }

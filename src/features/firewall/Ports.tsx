@@ -1,5 +1,5 @@
 import { Plus } from "lucide-react";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { Instance, PortInfo } from "../../../shared/types";
 import { useApi, usePanel } from "../../app/context";
 import {
@@ -29,14 +29,23 @@ export default function Ports({ instance }: { instance?: Instance }) {
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   const submitting = useRef(false);
-  const pending = useOperationJobs().some(
-    (job) =>
-      job.status === "pending" &&
+  const rules = useMemo(
+    () => data.data?.items.map(normalizePortRule) ?? [],
+    [data.data?.items],
+  );
+  const jobs = useOperationJobs();
+  const pending = useMemo(
+    () =>
       !!instance &&
-      job.accountId === instance.accountId &&
-      job.region === instance.region &&
-      (job.targetInstance === instance.id ||
-        job.instances.some((item) => item.name === instance.id)),
+      jobs.some(
+        (job) =>
+          job.status === "pending" &&
+          job.accountId === instance.accountId &&
+          job.region === instance.region &&
+          (job.targetInstance === instance.id ||
+            job.instances.some((item) => item.name === instance.id)),
+      ),
+    [jobs, instance],
   );
   async function submit(portInfo: PortInfo, close = false) {
     if (submitting.current || !instance || !target) return;
@@ -98,7 +107,7 @@ export default function Ports({ instance }: { instance?: Instance }) {
                 columns={["应用程序", "协议", "端口", "允许来源", "操作"]}
               />
             )}
-            {data.data?.items.map(normalizePortRule).map((r, index) => (
+            {rules.map((r, index) => (
               <tr className="resource-row" key={index}>
                 <td data-label="应用程序">
                   {applicationLabel(r.protocol, r.fromPort, r.toPort)}

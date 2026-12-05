@@ -103,6 +103,70 @@ test("today starts at local calendar midnight and excludes previous-day samples"
   assert.equal(halfHour.end - halfHour.start, 5 * 60000);
 });
 
+test("daily aggregation groups half-hour timezones across a year boundary and deduplicates Date/string samples", () => {
+  const window = {
+    start: new Date("2025-12-31T18:00Z"),
+    end: new Date("2025-12-31T19:00Z"),
+    utcOffsetMinutes: 330,
+  };
+  const inbound = [
+    { timestamp: new Date("2025-12-31T18:30Z"), sum: 2 },
+    { timestamp: "2025-12-31T18:30Z", sum: 5 },
+    { timestamp: "2025-12-31T18:25Z", sum: 1 },
+  ];
+  const result = aggregateTraffic(
+    [inbound, [{ timestamp: inbound[0].timestamp, sum: 3 }]],
+    window,
+  );
+  assert.deepEqual(result.daily, [
+    { date: "2025-12-31", inbound: 1, outbound: null },
+    { date: "2026-01-01", inbound: 2, outbound: 3 },
+  ]);
+  assert.deepEqual(result.samples, { inbound: 2, outbound: 1 });
+});
+
+test("monthly AWS metric windows put traffic on the correct local day in quarter-hour timezones", async () => {
+  const gateway = new AwsGateway({ account: () => ({ id: "one" }) });
+  const bursts = [
+    { at: Date.parse("2026-12-20T18:10Z"), bytes: 7 },
+    { at: Date.parse("2026-12-20T18:20Z"), bytes: 5 },
+  ];
+  const requests = [];
+  gateway.send = async (_a, _s, _r, _c, input) => {
+    const { metricName, startTime, endTime, period } = input;
+    if (metricName === "NetworkOut") return {};
+    requests.push(input);
+    const buckets = new Map();
+    for (const burst of bursts) {
+      if (burst.at < startTime || burst.at >= endTime) continue;
+      const at = Math.floor(burst.at / (period * 1000)) * (period * 1000);
+      buckets.set(at, (buckets.get(at) || 0) + burst.bytes);
+    }
+    return {
+      metricData: [...buckets].map(([timestamp, sum]) => ({
+        timestamp: new Date(timestamp),
+        sum,
+      })),
+    };
+  };
+  const result = await gateway.traffic(
+    { accountId: "one", region: "us-east-1", id: "test" },
+    "month",
+    new Date("2026-12-28T20:43Z"),
+    345,
+  );
+  assert.deepEqual(result.daily, [
+    { date: "2026-12-20", inbound: 7, outbound: null },
+    { date: "2026-12-21", inbound: 5, outbound: null },
+  ]);
+  assert.deepEqual(result.warnings, []);
+  assert.ok(
+    requests.every((p) => p.endTime - p.startTime <= 744 * p.period * 1000),
+  );
+  for (let i = 1; i < requests.length; i++)
+    assert.equal(+requests[i].startTime, +requests[i - 1].endTime);
+});
+
 test("only opt-in failures on an otherwise working account become unavailable-region notices; page revisits reuse results", async () => {
   const cache = new ResourceCache();
   const scope = {

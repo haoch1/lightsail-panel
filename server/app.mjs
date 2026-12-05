@@ -31,6 +31,7 @@ export function createApp(
     dist = resolve("dist"),
     sshOpener,
     collectResources = false,
+    deferWorkers = false,
     notificationSender,
   } = {},
 ) {
@@ -72,7 +73,6 @@ export function createApp(
         : false,
     }),
   );
-  app.use(express.json({ limit: "128kb" }));
   app.use("/api", (_req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
     next();
@@ -89,8 +89,9 @@ export function createApp(
     }
     next();
   });
+  app.use("/api", express.json({ limit: "128kb" }));
   function token(req) {
-    return /(?:^|;\s*)panel_session=([a-f0-9]+)/.exec(
+    return /(?:^|;\s*)panel_session=([a-f0-9]{64})(?:;|$)/.exec(
       req.headers.cookie || "",
     )?.[1];
   }
@@ -106,15 +107,17 @@ export function createApp(
   const attempts = new Map();
   function limit(req, res, next) {
     const key = req.socket.remoteAddress;
+    const now = Date.now();
+    // Entries are inserted in expiry order. Each expired address is visited once.
+    for (const [address, attempt] of attempts) {
+      if (attempt.until > now) break;
+      attempts.delete(address);
+    }
     const a = attempts.get(key);
-    if (a && a.until > Date.now() && a.count >= 10)
+    if (a && a.count >= 10)
       return res.status(429).json({ error: "尝试次数过多，请 10 分钟后重试" });
-    if (!a || a.until < Date.now())
-      attempts.set(key, { until: Date.now() + 600000, count: 1 });
+    if (!a) attempts.set(key, { until: now + 600000, count: 1 });
     else a.count++;
-    if (attempts.size > 1000)
-      for (const [k, v] of attempts)
-        if (v.until < Date.now()) attempts.delete(k);
     next();
   }
   app.get("/api/health", (_req, res) =>
@@ -182,32 +185,33 @@ export function createApp(
       .parse(req.body);
     const value = token(req);
     const s = store.renewSession(value, hours);
+    if (!s) return res.status(401).json({ error: "请先登录面板" });
     cookie(res, value, s.expires);
     res.json(s);
   });
 
-  // Resource mutations invalidate their own scope; account changes invalidate all snapshots.
-  app.use("/api", (req, res, next) => {
-    if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-      const path = req.path;
-      const update = mutationUpdate(path, req.body);
-      res.on("finish", () => {
-        if (update && res.statusCode < 400)
-          reads.invalidate((path) => matchesUpdate(path, update));
-        else if (res.statusCode < 400 && path.startsWith("/accounts"))
-          reads.accountsChanged();
-      });
-    }
-    next();
-  });
-
+  const writes = new Set();
+  function track(promise) {
+    writes.add(promise);
+    const remove = () => writes.delete(promise);
+    promise.then(remove, remove);
+    return promise;
+  }
+  const context = routeContext(store);
   const services = {
+    ...context,
+    track,
+    audited: (...args) => track(context.audited(...args)),
     store,
     gateway,
     notifications,
     ssh,
     read: reads.read.bind(reads),
-    ...routeContext(store),
+    accountsChanged: (id) => reads.accountsChanged(id),
+    invalidateMutation(path, body) {
+      const update = mutationUpdate(path, body);
+      if (update) reads.invalidate((key) => matchesUpdate(key, update));
+    },
   };
   let trafficGuard;
   const launchNetwork = new LaunchNetworkQueue(store, gateway, (job) => {
@@ -220,34 +224,74 @@ export function createApp(
     );
   });
   services.launchNetwork = launchNetwork;
-  launchNetwork.start();
   registerAccounts(app, services);
-  registerInstances(app, services);
   registerSsh(app, services);
   trafficGuard = new TrafficGuard(
     store,
     gateway,
-    (target, result, auditId, auditDetail) => {
-      launchNetwork.watch(
-        { ...target, action: "stop", auditDetail },
-        result,
-        "instances",
-        auditId,
-      );
+    (target, _result, _auditId, _auditDetail, phase) => {
+      // TrafficGuard owns its durable lifecycle and verifies the bound ARN and
+      // expected instance state. Do not hand its audit to a second observer.
       reads.invalidate((path) =>
-        matchesUpdate(path, { ...target, resources: ["instances"] }),
+        matchesUpdate(path, { ...target, resources: ["instances", "traffic"] }),
       );
+      const scope = new URLSearchParams({
+        accountId: target.accountId,
+        region: target.region,
+        service: target.service,
+      });
+      // The guard rule itself is a local read rather than a durable snapshot.
+      store.emit(
+        "snapshot:" +
+          encodeURIComponent(
+            `/traffic-limit?${scope}&id=${encodeURIComponent(target.id)}`,
+          ),
+      );
+      if (phase === "confirmed")
+        store.emit("snapshot:" + encodeURIComponent(`/instances?${scope}`));
     },
   );
   services.trafficGuard = trafficGuard;
-  trafficGuard.start();
+  registerInstances(app, services);
   registerMonitoring(app, services);
   registerNetworking(app, services);
   registerAudit(app, services);
   app.locals.closeEvents = registerEvents(app, services);
+  app.locals.shutdown = async (server) => {
+    const httpClosed = new Promise((done) => server.close(done));
+    app.locals.closeEvents();
+    const drains = await Promise.allSettled([
+      httpClosed,
+      ssh.close(),
+      launchNetwork.drain(),
+      trafficGuard.drain(),
+      notifications.drain(),
+    ]);
+    try {
+      // A disconnected HTTP client can still have an accepted AWS mutation in flight.
+      await Promise.allSettled(writes);
+      const failure = drains.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
+    } finally {
+      try {
+        reads.stop();
+        launchNetwork.stop();
+        trafficGuard.stop();
+        notifications.stop();
+        gateway.close();
+      } finally {
+        store.close();
+      }
+    }
+  };
   registerSettings(app, services);
-  notifications.start();
-  if (collectResources) reads.start();
+  app.locals.startWorkers = () => {
+    launchNetwork.start();
+    trafficGuard.start();
+    notifications.start();
+    if (collectResources) reads.start();
+  };
+  if (!deferWorkers) app.locals.startWorkers();
   app.use("/api", (_req, res) => res.status(404).json({ error: "接口不存在" }));
   if (existsSync(dist)) {
     const template = readFileSync(resolve(dist, "index.html"), "utf8");
@@ -304,7 +348,12 @@ export function createApp(
     );
     app.get("/{*path}", entry);
   }
-  app.use((e, _req, res, _next) => {
+  app.use((e, _req, res, next) => {
+    if (res.headersSent) return next(e);
+    if (e.type === "entity.parse.failed")
+      return res
+        .status(400)
+        .json({ error: "请求 JSON 格式无效", code: "SyntaxError" });
     if (e instanceof z.ZodError)
       return res
         .status(400)

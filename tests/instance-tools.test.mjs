@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { createApp } from "../server/app.mjs";
 import { AwsGateway } from "../server/aws.mjs";
 import { Store } from "../server/store.mjs";
 import { aggregateTraffic, trafficRange } from "../shared/traffic.mjs";
 function fixture(t) {
-  const root = resolve("../aws-panel-reference");
-  mkdirSync(root, { recursive: true });
+  const root = import.meta.dirname;
   const dir = mkdtempSync(join(root, "instance-tools-test-"));
   const store = new Store(dir);
   const account = store.saveAccount(

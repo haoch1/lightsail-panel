@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import type { TrafficData } from "../../../shared/types";
 import { bytes } from "../../components/ui";
 import { dailyTrafficChart } from "../../lib/daily-traffic";
@@ -15,17 +22,42 @@ export default function DailyTrafficChart({
   daily: TrafficData["daily"];
   loading: boolean;
 }) {
-  const bars = dailyTrafficChart(daily);
+  const bars = useMemo(() => dailyTrafficChart(daily), [daily]);
+  const barByDate = useMemo(
+    () => new Map(bars.map((day) => [day.date, day])),
+    [bars],
+  );
   const [selected, setSelected] = useState<string | null>(null);
   const chartRef = useRef<HTMLElement>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
+  const pendingPointer = useRef<{ date: string; x: number; y: number } | null>(
+    null,
+  );
+  const rafRef = useRef<number | null>(null);
   const [position, setPosition] = useState({ left: 8, top: 8 });
-  useEffect(() => {
-    const hide = () => setSelected(null);
-    window.addEventListener("resize", hide);
-    return () => window.removeEventListener("resize", hide);
+
+  const cancelPendingMove = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    pendingPointer.current = null;
   }, []);
-  function select(date: string, x: number, y: number) {
+
+  const hide = useCallback(() => {
+    cancelPendingMove();
+    setSelected(null);
+  }, [cancelPendingMove]);
+
+  useEffect(() => {
+    window.addEventListener("resize", hide);
+    return () => {
+      cancelPendingMove();
+      window.removeEventListener("resize", hide);
+    };
+  }, [hide, cancelPendingMove]);
+
+  const select = useCallback((date: string, x: number, y: number) => {
     const chart = chartRef.current;
     if (!chart) return;
     setSelected(date);
@@ -40,8 +72,24 @@ export default function DailyTrafficChart({
         { width: window.innerWidth, height: window.innerHeight },
       ),
     );
-  }
-  const active = bars.find((day) => day.date === selected);
+  }, []);
+
+  const scheduleSelect = useCallback(
+    (date: string, x: number, y: number) => {
+      pendingPointer.current = { date, x, y };
+      if (rafRef.current !== null) return;
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        const next = pendingPointer.current;
+        pendingPointer.current = null;
+        if (next) select(next.date, next.x, next.y);
+      });
+    },
+    [select],
+  );
+
+  const active = selected ? barByDate.get(selected) : undefined;
+
   return (
     <section
       ref={chartRef}
@@ -52,11 +100,10 @@ export default function DailyTrafficChart({
           !event.currentTarget.contains(document.activeElement) ||
           !document.activeElement?.matches(":focus-visible")
         )
-          setSelected(null);
+          hide();
       }}
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget))
-          setSelected(null);
+        if (!event.currentTarget.contains(event.relatedTarget)) hide();
       }}
     >
       <div className="daily-chart-heading">
@@ -71,7 +118,7 @@ export default function DailyTrafficChart({
                 ".daily-bar:focus-visible",
               );
             if (!focused?.dataset.date) {
-              setSelected(null);
+              hide();
               return;
             }
             const rect = focused.getBoundingClientRect();
@@ -89,6 +136,7 @@ export default function DailyTrafficChart({
             {bars.map((day, index) => (
               <button
                 key={day.date}
+                type="button"
                 className="daily-bar"
                 aria-label={`${day.date}，入站 ${amount(day.inbound)}，出站 ${amount(day.outbound)}，合计 ${amount(day.total)}`}
                 tabIndex={
@@ -101,9 +149,10 @@ export default function DailyTrafficChart({
                 data-missing={day.total === null || undefined}
                 onPointerMove={(event) => {
                   if (event.pointerType !== "touch")
-                    select(day.date, event.clientX, event.clientY);
+                    scheduleSelect(day.date, event.clientX, event.clientY);
                 }}
                 onFocus={(event) => {
+                  cancelPendingMove();
                   const rect = event.currentTarget.getBoundingClientRect();
                   select(
                     day.date,
@@ -112,6 +161,7 @@ export default function DailyTrafficChart({
                   );
                 }}
                 onClick={(event) => {
+                  cancelPendingMove();
                   const rect = event.currentTarget.getBoundingClientRect();
                   select(
                     day.date,
@@ -130,7 +180,7 @@ export default function DailyTrafficChart({
                           : event.key === "End"
                             ? bars.length - 1
                             : null;
-                  if (event.key === "Escape") setSelected(null);
+                  if (event.key === "Escape") hide();
                   if (next === null) return;
                   event.preventDefault();
                   const target = Math.max(0, Math.min(bars.length - 1, next));

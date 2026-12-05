@@ -1,7 +1,14 @@
 import * as V from "../validation.mjs";
 export function registerNetworking(
   app,
-  { gateway, context, audited, read, launchNetwork },
+  {
+    gateway,
+    context,
+    audited,
+    read,
+    launchNetwork,
+    invalidateMutation = () => {},
+  },
 ) {
   app.get("/api/static-ips", async (req, res) => {
     const q = context(req);
@@ -29,6 +36,7 @@ export function registerNetworking(
           auditId,
         ),
     );
+    invalidateMutation("/static-ips", v);
     res.json(result);
   });
 
@@ -51,6 +59,7 @@ export function registerNetworking(
           auditId,
         ),
     );
+    invalidateMutation("/ports", v);
     res.json(result);
   });
 }

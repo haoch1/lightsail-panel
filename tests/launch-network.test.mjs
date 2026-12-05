@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { createApp } from "../server/app.mjs";
 import { AwsGateway } from "../server/aws.mjs";
@@ -27,8 +27,7 @@ function fixture(t) {
     };
     return queue;
   };
-  const root = resolve("../aws-panel-reference");
-  mkdirSync(root, { recursive: true });
+  const root = import.meta.dirname;
   const dir = mkdtempSync(join(root, "network-test-"));
   let store = new Store(dir);
   const account = store.saveAccount(
@@ -126,6 +125,62 @@ async function finish(f) {
     await f.queue.tick();
   return f.store.launchNetwork(f.input.token);
 }
+
+test("deleting an account during a worker read cannot resurrect its jobs", async (t) => {
+  const f = fixture(t);
+  const entered = Promise.withResolvers(),
+    reply = Promise.withResolvers();
+  f.gateway.send = () => {
+    entered.resolve();
+    return reply.promise;
+  };
+  const job = f.queue.enqueue(f.input, {});
+  const working = f.queue.tick();
+  await entered.promise;
+  f.store.deleteAccount(f.input.accountId);
+  reply.resolve({ instance: { state: { name: "running" } } });
+  await working;
+  assert.equal(f.store.launchNetwork(job.id), null);
+  assert.throws(() => f.queue.enqueue(f.input, {}), { status: 404 });
+  assert.throws(() => f.queue.watch({ ...f.input, action: "start" }), {
+    status: 404,
+  });
+});
+
+test("draining the launch worker persists an accepted network operation before closing", async (t) => {
+  const f = fixture(t);
+  const job = f.queue.enqueue(f.input, {});
+  await f.queue.tick();
+  const entered = Promise.withResolvers(),
+    reply = Promise.withResolvers();
+  f.gateway.send = (_account, _service, _region, command) => {
+    assert.equal(command, "PutInstancePublicPorts");
+    entered.resolve();
+    return reply.promise;
+  };
+  const working = f.queue.tick();
+  await entered.promise;
+  const drain = f.queue.drain();
+  reply.resolve({ operation: { id: "accepted" } });
+  await Promise.all([working, drain]);
+  const saved = f.store.launchNetwork(job.id);
+  assert.equal(saved.instances[0].stage, "allocate");
+  assert.deepEqual(saved.instances[0].operations, ["accepted"]);
+  f.gateway.send = () => assert.fail("drained worker made a new request");
+  await f.queue.tick();
+});
+
+test("a notification callback failure cannot replay a terminal job", async (t) => {
+  const f = fixture(t);
+  const job = f.queue.watch({ ...f.input, action: "start", id: f.input.name });
+  f.queue.invalidate = () => {
+    throw Error("observer failed");
+  };
+  await assert.rejects(f.queue.tick(), /observer failed/);
+  assert.equal(f.store.launchNetwork(job.id).status, "success");
+  await f.queue.tick();
+  assert.equal(f.store.logs().length, 1);
+});
 
 test("partial batch completion invalidates the affected scope before all instances finish", async (t) => {
   const f = fixture(t),
@@ -596,7 +651,7 @@ test("launch HTTP persists idempotency across restart and progress reads require
   let server;
   const open = async () => {
     server = createApp(f.store, f.gateway, {
-      dist: resolve("../aws-panel-reference/no-dist"),
+      dist: join(import.meta.dirname, "no-dist"),
     }).listen(0, "127.0.0.1");
     await new Promise((r) => server.once("listening", r));
     return `http://127.0.0.1:${server.address().port}/api`;

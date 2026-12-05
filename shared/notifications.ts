@@ -13,8 +13,8 @@ export const notificationChoices = [
   },
   {
     value: "traffic-stop",
-    label: "流量保护关机",
-    hint: "达到已配置阈值后的关机结果",
+    label: "流量保护开关机",
+    hint: "达到阈值后的关机及新计费月自动开机结果",
   },
   {
     value: "status",

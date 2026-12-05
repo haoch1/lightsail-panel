@@ -15,10 +15,20 @@ export class AwsGateway {
     this.regionCache = new Map();
     this.locks = new Set();
   }
-  invalidate() {
-    for (const { client } of this.clients.values()) client.destroy();
-    this.clients.clear();
-    this.regionCache.clear();
+  invalidate(accountId) {
+    for (const [key, entry] of this.clients) {
+      if (accountId !== undefined && entry.accountId !== accountId) continue;
+      this.clients.delete(key);
+      entry.abort.abort();
+      entry.client.destroy();
+    }
+    for (const [key, entry] of this.regionCache)
+      if (accountId === undefined || entry.accountId === accountId)
+        this.regionCache.delete(key);
+  }
+  close() {
+    this.closed = true;
+    this.invalidate();
   }
   options(...args) {
     return transport.options(this, ...args);

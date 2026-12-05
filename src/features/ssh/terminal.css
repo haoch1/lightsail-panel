@@ -140,6 +140,11 @@
     display: flex;
   }
 }
+@media (pointer: coarse) {
+  .ssh-key-btn {
+    min-height: 44px;
+  }
+}
 @media (max-width: 760px) {
   .modal.wide.ssh-modal.fullscreen {
     padding: 14px;

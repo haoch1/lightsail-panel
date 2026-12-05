@@ -1,58 +1,6 @@
 @media (max-width: 900px) {
-  .topbar {
-    height: auto;
-    min-height: 56px;
-    padding: 8px 16px;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .topbar-left {
-    flex: 1;
-  }
-  .topbar-left .breadcrumb {
-    display: none;
-  }
-  .topbar > .top-control {
-    flex: 0 1 200px;
-  }
-  .topbar .region-select {
-    width: 100%;
-  }
-  .topbar .account-manager-button {
-    width: 40px;
-    padding: 0;
-  }
-  .account-manager-button span {
-    display: none;
-  }
-  .top-right {
-    margin-left: auto;
-    flex: 0 0 auto;
-    justify-content: flex-end;
-  }
-  .topbar .account-select {
-    width: 140px;
-  }
-  .top-right .demo-exit {
-    display: none;
-  }
-  .info-columns {
-    grid-template-columns: 1fr;
-  }
-  .resource-picker .custom-select {
-    flex: 1;
-    min-width: 0;
-  }
-  .modal.wide.traffic-modal,
-  .modal.wide.firewall-modal {
-    width: 100%;
-  }
-  .traffic-modal .traffic-content,
   .firewall-modal .ports-content {
     height: auto;
-  }
-  .traffic-modal .traffic-daily .table-wrap {
-    max-height: 320px;
   }
   .details > div {
     grid-template-columns: 90px minmax(0, 1fr);
@@ -60,18 +8,6 @@
   }
 }
 @media (max-width: 600px) {
-  .topbar .select-trigger {
-    padding: 9px 10px;
-  }
-  .topbar-left .demo-indicator {
-    padding: 4px 6px;
-  }
-  .field .select-trigger {
-    font-size: var(--font-section);
-  }
-  .form-grid {
-    grid-template-columns: 1fr;
-  }
   .launch-footer {
     flex-direction: column;
     align-items: stretch;
@@ -80,40 +16,29 @@
   .launch-footer .button {
     align-self: flex-end;
   }
-  .resource-picker .field {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .resource-picker .custom-select {
-    width: 100%;
-  }
-  .form-panel .select-value {
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .table-wrap .responsive-table,
-  .responsive-table tbody {
+  .table-wrap .responsive-table:where(:not(.notification-table)),
+  .responsive-table:where(:not(.notification-table)) tbody {
     display: block;
     width: 100%;
     min-width: 0;
     table-layout: auto;
     white-space: normal;
   }
-  .responsive-table thead {
+  .responsive-table:where(:not(.notification-table)) thead {
     display: none;
   }
-  .responsive-table tr {
+  .responsive-table:where(:not(.notification-table)) tr {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 18px 16px;
-    padding: 20px 16px;
+    gap: 12px 16px;
+    padding: 14px 16px;
     position: relative;
     border-top: 1px solid var(--border);
   }
-  .responsive-table tr:first-child {
+  .responsive-table:where(:not(.notification-table)) tr:first-child {
     border: 0;
   }
-  .table-wrap .responsive-table td {
+  .table-wrap .responsive-table:where(:not(.notification-table)) td {
     display: block;
     width: auto;
     min-width: 0;
@@ -124,56 +49,41 @@
     white-space: normal;
     overflow-wrap: anywhere;
   }
-  .responsive-table td::before {
+  .responsive-table:where(:not(.notification-table)) td::before {
     content: attr(data-label);
     display: block;
     font-size: var(--font-xs);
     color: var(--muted);
     margin-bottom: 6px;
   }
-  .responsive-table td[data-label="实例"],
-  .responsive-table td[data-label="名称"],
-  .responsive-table td[data-label="网络"],
-  .responsive-table td[data-label="账户 / 区域"],
-  .responsive-table td[data-label="详情"],
-  .responsive-table td[data-label="允许来源"],
-  .responsive-table td[data-label="目标资源"],
-  .responsive-table td[data-label="时间"],
-  .responsive-table td:last-child {
+  .responsive-table:where(:not(.notification-table)) td:is(
+    [data-label="名称"],
+    [data-label="操作"],
+    [data-label="账户 / 区域"],
+    [data-label="详情"],
+    [data-label="允许来源"],
+    [data-label="目标资源"],
+    [data-label="时间"],
+    :last-child
+  ) {
     grid-column: 1/-1;
   }
-  .responsive-table td:last-child {
+  .responsive-table:where(:not(.notification-table)) td[data-label="操作"]:last-child {
     border-top: 1px solid var(--border);
     padding-top: 16px;
     text-align: left;
   }
-  .responsive-table td:last-child::before {
+  .responsive-table:where(:not(.notification-table)) td[data-label="操作"]:last-child::before {
     content: none;
   }
   .account-table .row-actions,
   .static-ip-table .row-actions {
     justify-content: flex-start;
   }
-  .responsive-table .instance-addresses {
-    min-width: 0;
-    max-width: 100%;
-  }
-  .responsive-table .copy-text {
-    min-width: 0;
-    flex-shrink: 1;
-  }
-  .responsive-table .copy-text span {
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .responsive-table .subline {
+  .responsive-table:where(:not(.notification-table)) .subline {
     max-width: none;
     white-space: normal;
     overflow: visible;
-  }
-  .responsive-table .traffic-link {
-    width: 100%;
-    max-width: none;
   }
   .firewall-table,
   .firewall-modal .firewall-table {
@@ -181,19 +91,12 @@
   }
   .firewall-sources {
     min-width: 0;
-    font-size: var(--font-sm) !important;
+    font-size: var(--font-sm);
   }
   .details > div {
     grid-template-columns: 80px minmax(0, 1fr);
   }
   .account-manager-toolbar {
-    flex-wrap: wrap;
-  }
-  .modal-actions {
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .pagination {
     flex-wrap: wrap;
   }
 }

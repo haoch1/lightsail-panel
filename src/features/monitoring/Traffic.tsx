@@ -1,6 +1,6 @@
 import { ChevronDown } from "lucide-react";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { Instance, TrafficData } from "../../../shared/types";
 import { useApi } from "../../app/context";
 import {
@@ -16,7 +16,9 @@ import { query } from "../../lib/api";
 import DailyTrafficChart from "./DailyTrafficChart";
 import { Skeleton } from "../../components/ui/Skeleton";
 
+const DAILY_COLUMNS = ["日期", "入站", "出站", "合计"];
 const size = (n: number | null) => (n === null ? "—" : bytes(n));
+
 function TrafficTotal({
   label,
   value,
@@ -43,15 +45,17 @@ function TrafficTotal({
     </div>
   );
 }
+
 export default function Traffic({ instance }: { instance?: Instance }) {
   const [range, setRange] = useState("month");
+  const browserOffset = useMemo(() => -new Date().getTimezoneOffset(), []);
   const { data, error, loading, previousData, refresh } = useApi<TrafficData>(
     instance
       ? "/traffic?" +
           query({
             ...targetOf(instance),
             range,
-            utcOffsetMinutes: -new Date().getTimezoneOffset(),
+            utcOffsetMinutes: browserOffset,
           })
       : null,
     {
@@ -59,10 +63,11 @@ export default function Traffic({ instance }: { instance?: Instance }) {
     },
   );
   const initialLoading = !instance || (loading && !data);
-  const daily = data?.daily
-    .slice()
-    .sort((a, b) => b.date.localeCompare(a.date));
-  const offset = data?.utcOffsetMinutes ?? -new Date().getTimezoneOffset();
+  const daily = useMemo(
+    () => data?.daily.slice().sort((a, b) => b.date.localeCompare(a.date)),
+    [data?.daily],
+  );
+  const offset = data?.utcOffsetMinutes ?? browserOffset;
   const displayTime = (iso: string) =>
     new Date(new Date(iso).getTime() + offset * 60000)
       .toISOString()
@@ -77,9 +82,11 @@ export default function Traffic({ instance }: { instance?: Instance }) {
     startTime.slice(0, 10) === endTime.slice(0, 10)
       ? endTime.slice(11)
       : endTime;
+  const warningText = data?.warnings.length ? data.warnings.join("；") : "";
+
   return (
     <div className="traffic-content" aria-busy={initialLoading || loading}>
-      <div className="toolbar">
+      <div className="toolbar traffic-toolbar">
         <SegmentedControl
           label="统计周期"
           value={range}
@@ -94,9 +101,11 @@ export default function Traffic({ instance }: { instance?: Instance }) {
         <RefreshButton loading={initialLoading || loading} onClick={refresh} />
       </div>
       {error && <ErrorBox message={error} retry={refresh} />}
-      {data?.warnings.map((w, n) => (
-        <ErrorBox key={n} message={w} retry={refresh} />
-      ))}
+      {!error && warningText && (
+        <div className="traffic-warning" role="status">
+          {warningText}
+        </div>
+      )}
       <section className="traffic-overview" aria-label="流量汇总">
         <TrafficTotal
           label="入站流量"
@@ -135,7 +144,7 @@ export default function Traffic({ instance }: { instance?: Instance }) {
           每日明细
         </summary>
         <div className="table-wrap">
-          <table className="traffic-daily-table">
+          <table className="traffic-daily-table" aria-label="每日流量明细">
             <thead>
               <tr>
                 <th>日期</th>
@@ -145,9 +154,7 @@ export default function Traffic({ instance }: { instance?: Instance }) {
               </tr>
             </thead>
             <tbody>
-              {initialLoading && (
-                <TableLoading columns={["日期", "入站", "出站", "合计"]} />
-              )}
+              {initialLoading && <TableLoading columns={DAILY_COLUMNS} />}
               {daily?.map((d) => (
                 <tr className="resource-row" key={d.date}>
                   <td data-label="日期">{d.date}</td>

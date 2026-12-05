@@ -4,9 +4,10 @@ import { Shield } from "lucide-react";
 import { useState } from "react";
 import type { Scan } from "../../../shared/types";
 import { usePanel } from "../../app/context";
-import { Empty, Field } from "../../components/ui";
+import { Empty, Field, PageHeader } from "../../components/ui";
 import Select from "../../components/ui/Select";
 import Ports from "./Ports";
+
 export default function Firewall() {
   const p = usePanel();
   const data = useInstances(p);
@@ -18,14 +19,7 @@ export default function Firewall() {
   const initialLoading = data.loading && !instance;
   return (
     <>
-      <div className="page-heading">
-        <div>
-          <h1>
-            <Shield size={20} />
-            防火墙
-          </h1>
-        </div>
-      </div>
+      <PageHeader title="防火墙" icon={Shield} />
       <section className="resource-picker">
         <Field label="实例">
           <Select

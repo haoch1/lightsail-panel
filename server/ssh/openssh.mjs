@@ -123,14 +123,23 @@ export function sshArguments(files, host, username, marker) {
 export async function openSsh(
   details,
   size,
-  { spawnPty = spawn, directory = tmpdir() } = {},
+  { spawnPty = spawn, directory = tmpdir(), onError } = {},
 ) {
   const access = accessFiles(details);
   const marker = "LIGHTSAIL_PANEL_READY_" + randomBytes(16).toString("hex");
   const dir = await mkdtemp(join(directory, "lightsail-panel-ssh-"));
   let terminal;
+  let removing;
   const cleanup = () =>
-    rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    (removing ??= rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    }).catch((error) => {
+      removing = undefined;
+      throw error;
+    }));
   try {
     if (process.platform === "win32") {
       const identity = [process.env.USERDOMAIN, process.env.USERNAME]
@@ -147,14 +156,11 @@ export async function openSsh(
       cert: join(dir, "identity-cert.pub"),
       hosts: join(dir, "known_hosts"),
     };
-    await Promise.all([
-      writeFile(files.key, access.privateKey, { mode: 0o600, flag: "wx" }),
-      writeFile(files.cert, access.certificate + "\n", {
-        mode: 0o600,
-        flag: "wx",
-      }),
-      writeFile(files.hosts, access.knownHosts, { mode: 0o600, flag: "wx" }),
-    ]);
+    // Finish each write before rollback can remove the directory.
+    const flags = { mode: 0o600, flag: "wx" };
+    await writeFile(files.key, access.privateKey, flags);
+    await writeFile(files.cert, access.certificate + "\n", flags);
+    await writeFile(files.hosts, access.knownHosts, flags);
     // Forward only OS/terminal variables; AWS and panel secrets never reach the child.
     const env = Object.fromEntries(
       [
@@ -183,8 +189,24 @@ export async function openSsh(
         env,
       },
     );
-    // Keys are temporary OS-protected files, removed on every normal exit/failure.
+    // Keep a handler installed after shutdown for delayed native socket errors.
+    let finished = false;
+    terminal.on("error", () => {
+      if (finished) return;
+      finished = true;
+      if (onError) onError();
+      else {
+        try {
+          terminal.kill();
+        } catch {
+          /* already exited */
+        }
+      }
+      void cleanup().catch(() => {});
+    });
     terminal.onExit(() => {
+      finished = true;
+      onError = undefined;
       void cleanup().catch(() => {});
     });
     return {

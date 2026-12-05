@@ -8,7 +8,6 @@
   font-size: var(--font-sm);
   grid-template-columns: 112px minmax(0, 1fr);
   padding: 11px 0;
-  border-color: var(--border);
 }
 .details > div:last-child {
   border: 0;
@@ -22,36 +21,13 @@
   min-width: 0;
 }
 
-.resource-picker {
-  padding-bottom: 18px;
-  margin-bottom: 18px;
-  border-bottom: 1px solid var(--border);
-}
-.resource-picker .field {
-  flex-direction: row;
-  align-items: center;
-  gap: 12px;
-  margin: 0;
-}
-.resource-picker .field > label {
-  flex-shrink: 0;
-  color: var(--muted);
-  font-size: var(--font-sm);
-}
-.resource-picker .custom-select {
-  width: min(100%, 240px);
-  max-width: 240px;
-  min-width: 0;
-}
 .resource-note {
   margin: 12px 0 0;
   color: var(--muted);
   font-size: var(--font-xs);
   line-height: 1.6;
 }
-.form-panel h2 {
-  font-weight: var(--weight-semibold);
-  font-size: var(--font-label);
+.form-panel > h2 {
   margin-bottom: 20px;
 }
 .launch-page form {
@@ -62,76 +38,16 @@
   font-size: var(--font-sm);
   color: var(--muted);
   margin-top: 0;
-  margin-bottom: 23px;
-}
-.form-note {
-  font-size: var(--font-xs);
-  color: var(--muted);
-  display: flex;
-  gap: 5px;
-  align-items: center;
+  margin-bottom: 16px;
 }
 .launch-footer {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin: 23px 0;
   gap: 16px;
-}
-.launch-footer p {
-  font-size: var(--font-xs);
-  color: var(--muted);
-}
-.section-title {
-  font-size: var(--font-label);
-  margin: 25px 0 16px;
-}
-.info-columns {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 18px;
-  margin: 25px 0;
-}
-.panel {
-  border: 1px solid var(--border);
-  background: var(--surface);
-  border-radius: 8px;
-  padding: 22px;
-  margin-top: 20px;
-}
-.panel h2 {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: var(--font-label);
-  line-height: 1.5;
-}
-.panel p {
-  color: var(--muted);
-  margin-top: 12px;
-  font-size: var(--font-sm);
-}
-.panel.no-padding {
-  padding: 0;
-  overflow: hidden;
-}
-.panel-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  border-bottom: 1px solid var(--border);
-  padding: 18px 22px;
-}
-.plain-list {
-  padding-left: 18px;
-  color: var(--muted);
-  font-size: var(--font-xs);
-  line-height: 2;
-  margin: 13px 0 5px;
 }
 .startup-script {
   font-family: var(--mono);
-  font-size: var(--font-sm) !important;
   line-height: 1.85;
   min-height: 188px;
 }
@@ -139,17 +55,6 @@
   margin-bottom: 0;
   flex-wrap: wrap;
   align-items: center;
-}
-.image-blueprint {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin: -8px 0 22px;
-  color: var(--muted);
-  font-size: var(--font-xs);
-}
-.image-blueprint code {
-  color: var(--text);
 }
 .bundle-select,
 .bundle-menu {
@@ -189,20 +94,6 @@
   font-size: var(--font-md);
   line-height: 22px;
 }
-.network-description {
-  display: block;
-  font-size: var(--font-xs);
-  color: var(--muted);
-  line-height: 1.7;
-  margin-top: 3px;
-}
-.recommended {
-  background: var(--success-soft);
-  color: var(--success);
-  border-radius: 4px;
-  padding: 0 6px;
-  font-size: var(--font-xs);
-}
 .firewall-sources {
   white-space: normal;
   min-width: 220px;
@@ -210,9 +101,6 @@
   overflow-wrap: anywhere;
   font-family: var(--mono);
   font-size: var(--font-md);
-}
-.resource-scope {
-  margin-bottom: 16px;
 }
 .ssh-download {
   display: flex;
@@ -225,40 +113,12 @@
   font-size: var(--font-xs);
   line-height: 1.6;
 }
-.ssh-key-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-.ssh-key-help {
-  margin: 12px 0 0;
-  font-size: var(--font-xs);
-  line-height: 1.65;
-}
-.key-fingerprint {
-  font-size: var(--font-xs);
-  overflow-wrap: anywhere;
-}
-.traffic-content {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-.traffic-content > :not(.traffic-daily) {
-  flex-shrink: 0;
-}
-.traffic-modal .traffic-content,
 .firewall-modal .ports-content {
   height: 100%;
 }
 .firewall-modal .firewall-table {
   flex: 0 1 auto;
   min-height: 0;
-}
-.traffic-modal .traffic-daily .table-wrap {
-  height: auto;
-  max-height: 240px;
 }
 .ports-content {
   display: flex;
@@ -297,16 +157,6 @@
   position: sticky;
   top: 0;
 }
-.traffic-daily th {
-  position: sticky;
-  top: 0;
-}
-.traffic-note {
-  font-size: var(--font-xs);
-  color: var(--muted);
-  line-height: 1.75;
-  margin: 16px 0;
-}
 .account-manager-toolbar {
   display: flex;
   align-items: center;
@@ -315,24 +165,8 @@
   margin-bottom: 18px;
   font-size: var(--font-sm);
 }
-.account-manager-note {
-  margin-top: 16px;
-  font-size: var(--font-xs);
-  color: var(--muted);
-}
 .account-table table {
   min-width: 560px;
-}
-.refresh-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-.refresh-turn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  animation: refresh-turn 1s cubic-bezier(0.38, 0.08, 0.24, 1) 1;
 }
 .launch-network-options .field-help {
   margin: 8px 0 14px;
@@ -459,23 +293,55 @@
 }
 .traffic-limit-usage {
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-item);
   padding: 16px;
   margin-bottom: 24px;
-  background: var(--subtle);
+  background: var(--canvas);
 }
 .input-placeholder {
-  height: 40px;
-  padding: 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--subtle);
-}
-.traffic-limit-placeholder .check-label {
-  min-height: 22px;
+  min-height: var(--control-height);
+  display: flex;
   align-items: center;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--subtle);
 }
 .traffic-limit-placeholder .check-label .table-placeholder {
   width: 160px;
   margin: 0;
+}
+.table-wrap + .notice {
+  margin-top: 16px;
+}
+.skeleton.skeleton-count {
+  width: 1.5em;
+}
+.instances-loading .page-actions .skeleton-button:last-child {
+  width: 104px;
+}
+.page-skeleton .skeleton-search {
+  width: min(280px, 100%);
+}
+.instances-loading .skeleton-filter {
+  width: min(160px, 100%);
+}
+.page-skeleton .skeleton-picker {
+  width: min(240px, 100%);
+}
+.page-skeleton .skeleton-segment {
+  width: min(220px, 100%);
+}
+.page-skeleton .traffic-range .skeleton-range {
+  width: min(280px, 100%);
+}
+@media (max-width: 900px) {
+  .instances-loading .page-actions .skeleton-button,
+  .instances-loading .page-actions .skeleton-button:last-child {
+    width: 100%;
+  }
+  .instances-loading .skeleton-search {
+    width: 100%;
+    flex: 1 1 100%;
+  }
 }

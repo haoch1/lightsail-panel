@@ -2,9 +2,11 @@
 export function TableLoading({
   columns,
   lines = 1,
+  announce = true,
 }: {
   columns: string[];
   lines?: number | number[];
+  announce?: boolean;
 }) {
   return (
     <tr className="table-loading-row">
@@ -14,7 +16,7 @@ export function TableLoading({
           data-label={label || undefined}
           className={label ? undefined : "check-cell"}
         >
-          {index === 0 && (
+          {announce && index === 0 && (
             <span className="sr-only" role="status">
               正在读取数据…
             </span>

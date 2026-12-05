@@ -3,7 +3,17 @@ import * as V from "../validation.mjs";
 import { launchFingerprint } from "../launch-network.mjs";
 export function registerInstances(
   app,
-  { store, gateway, context, audited, launchRequests, launchNetwork, read },
+  {
+    store,
+    gateway,
+    context,
+    audited,
+    launchRequests,
+    launchNetwork,
+    trafficGuard,
+    read,
+    invalidateMutation = () => {},
+  },
 ) {
   app.get("/api/regions", async (req, res) => {
     const id = z.string().min(1).parse(req.query.accountId);
@@ -28,6 +38,9 @@ export function registerInstances(
     const result = await read(req, () =>
       gateway.scan(ids, q.service, q.region),
     );
+    // Snapshot invalidation after a confirmed guard action may briefly serve
+    // the previous transitional state. Never turn stale observations into jobs.
+    if (result.snapshotStale) return res.json(result);
     for (const item of result.items)
       if (
         [
@@ -37,7 +50,15 @@ export function registerInstances(
           "rebooting",
           "shutting-down",
         ].includes(item.state)
-      )
+      ) {
+        // Automatic traffic mutations have their own durable observation/audit;
+        // a passive inventory read must not create a competing lifecycle job.
+        const rule = trafficGuard?.get({
+          accountId: item.accountId,
+          region: item.region,
+          id: item.id,
+        });
+        if (rule?.pendingStop || rule?.pendingStart) continue;
         launchNetwork.watch({
           accountId: item.accountId,
           region: item.region,
@@ -51,6 +72,7 @@ export function registerInstances(
                 ? "terminate"
                 : "start",
         });
+      }
     res.json(result);
   });
 
@@ -59,8 +81,20 @@ export function registerInstances(
     if (v.action === "terminate" && v.confirm !== v.id)
       return res.status(400).json({ error: "请输入实例 ID 确认终止" });
     const result = await audited(v.action, v.id, v.accountId, (auditId) =>
-      launchNetwork.run(v, "instances", () => gateway.perform(v), auditId),
+      launchNetwork.run(
+        v,
+        "instances",
+        () => {
+          // A manual power action takes ownership away from automatic recovery
+          // before the AWS request, including an ambiguous response or restart.
+          if (["start", "stop", "reboot", "terminate"].includes(v.action))
+            trafficGuard?.manualIntervention(v);
+          return gateway.perform(v);
+        },
+        auditId,
+      ),
     );
+    invalidateMutation("/instances/action", v);
     res.json(result);
   });
 
@@ -84,14 +118,10 @@ export function registerInstances(
 
   app.post("/api/launch", async (req, res) => {
     const v = V.launch.parse(req.body);
-    const key = `${v.accountId}:${v.token}`;
-    const fingerprint = JSON.stringify(v);
+    const fingerprint = launchFingerprint(v);
     const saved = store.launchNetwork(v.token);
     if (saved) {
-      if (
-        saved.accountId !== v.accountId ||
-        saved.fingerprint !== launchFingerprint(v)
-      )
+      if (saved.accountId !== v.accountId || saved.fingerprint !== fingerprint)
         return res
           .status(409)
           .json({ error: "幂等令牌已用于其他创建参数，请重新打开创建页面" });
@@ -100,7 +130,7 @@ export function registerInstances(
         notice: "创建请求已提交，请查看网络配置进度",
       });
     }
-    const existing = launchRequests.get(key);
+    const existing = launchRequests.get(v.token);
     if (existing) {
       if (existing.fingerprint !== fingerprint)
         return res
@@ -110,21 +140,19 @@ export function registerInstances(
     }
     const promise = audited("launch", v.name, v.accountId, async (auditId) => {
       const result = await gateway.launch(v);
+      const networkJob = launchNetwork.enqueue(v, result, auditId);
+      invalidateMutation("/launch", v);
       return {
         ...result,
-        networkJob: launchNetwork.enqueue(v, result, auditId),
+        networkJob,
         notice: "创建请求已提交，实例就绪后将自动配置网络",
       };
     });
-    launchRequests.set(key, { fingerprint, promise });
+    launchRequests.set(v.token, { fingerprint, promise });
     try {
       res.json(await promise);
-    } catch (e) {
-      launchRequests.delete(key);
-      throw e;
     } finally {
-      if (launchRequests.size > 1000)
-        launchRequests.delete(launchRequests.keys().next().value);
+      launchRequests.delete(v.token);
     }
   });
 }

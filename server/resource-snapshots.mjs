@@ -2,18 +2,56 @@ import { AUTO_REFRESH_MS, nextRefreshAt } from "../shared/refresh-policy.ts";
 import { trafficRange } from "../shared/traffic.mjs";
 import { scrubError } from "./aws/shared.mjs";
 
+const regionalDefaults = new Set(["/bundles", "/catalog", "/static-ips"]);
+const snapshotPaths = new Set([
+  "/regions",
+  "/instances",
+  "/ports",
+  "/traffic",
+  ...regionalDefaults,
+]);
+
 export function snapshotKey(path, query) {
   path = path.replace(/^\/api(?=\/)/, "");
-  const params = new URLSearchParams(
-    Object.entries(query).filter(([key]) => key !== "refresh"),
-  );
-  if (!params.has("service")) params.set("service", "lightsail");
+  const params = new URLSearchParams({ service: "lightsail" });
+  if (query.accountId !== undefined) params.set("accountId", query.accountId);
+  if (path !== "/regions") {
+    const region =
+      query.region ?? (regionalDefaults.has(path) ? "us-east-1" : undefined);
+    if (region !== undefined) params.set("region", region);
+  }
+  if ((path === "/ports" || path === "/traffic") && query.id !== undefined)
+    params.set("id", query.id);
   if (path === "/traffic") {
-    if (!params.has("range")) params.set("range", "month");
-    if (!params.has("utcOffsetMinutes")) params.set("utcOffsetMinutes", "0");
+    params.set("range", query.range || "month");
+    params.set("utcOffsetMinutes", String(Number(query.utcOffsetMinutes || 0)));
   }
   params.sort();
   return path + "?" + params;
+}
+
+export function canonicalStoredKey(key, accountId) {
+  const [path, search] = key.split("?");
+  if (!snapshotPaths.has(path)) return null;
+  const q = Object.fromEntries(new URLSearchParams(search));
+  if (!q.accountId || (accountId !== undefined && accountId !== q.accountId))
+    return null;
+  if (path !== "/static-ips" && q.service && q.service !== "lightsail")
+    return null;
+  if (path !== "/regions" && !regionalDefaults.has(path) && !q.region)
+    return null;
+  if ((path === "/ports" || path === "/traffic") && !q.id) return null;
+  if (path === "/traffic") {
+    const offset = Number(q.utcOffsetMinutes || 0);
+    if (
+      !["month", "today", "7d", "30d"].includes(q.range || "month") ||
+      !Number.isInteger(offset) ||
+      offset < -720 ||
+      offset > 840
+    )
+      return null;
+  }
+  return snapshotKey(path, q);
 }
 
 const entryResources = {
@@ -32,8 +70,18 @@ export class ResourceSnapshots {
     this.store = store;
     this.gateway = gateway;
     this.now = now;
+    let saved = store.snapshots();
+    const changes = [];
+    for (const row of saved) {
+      const key = canonicalStoredKey(row.key, row.account_id);
+      if (key !== row.key) changes.push([row.key, key]);
+    }
+    if (changes.length) {
+      store.rekeySnapshots(changes);
+      saved = store.snapshots();
+    }
     this.entries = new Map(
-      store.snapshots().map((row) => [
+      saved.map((row) => [
         row.key,
         {
           value: row.value,
@@ -69,6 +117,7 @@ export class ResourceSnapshots {
   }
   view(key, entry) {
     const value = { ...entry.value };
+    const now = this.now();
     if (entry.error) {
       if (key.startsWith("/instances?")) {
         const q = new URLSearchParams(key.split("?")[1]);
@@ -88,10 +137,9 @@ export class ResourceSnapshots {
       ...value,
       // A stale response gets a short browser recheck deadline, never an expired
       // deadline that would cause an immediate refresh loop while AWS is pending.
-      cacheExpiresAt:
-        entry.expires > this.now() ? entry.expires : this.now() + 30_000,
+      cacheExpiresAt: entry.expires > now ? entry.expires : now + 30_000,
       snapshotAt: entry.at,
-      snapshotStale: !!entry.error || entry.expires <= this.now(),
+      snapshotStale: !!entry.error || entry.expires <= now,
       snapshotRefreshing: !!entry.pending,
       snapshotError: entry.error || undefined,
     };
@@ -116,12 +164,13 @@ export class ResourceSnapshots {
       (a, b) => priority(...a) - priority(...b),
     );
     for (const [key, entry] of entries) {
+      if (resources.length >= 512) break;
       const [resource, query] = key.split("?");
       const q = new URLSearchParams(query);
       if (
+        !allowed.includes(resource) ||
         !accounts.has(q.get("accountId")) ||
         !this.usable(key, entry) ||
-        !allowed.includes(resource) ||
         (resource === "/traffic" &&
           q.get("range") !== "month" &&
           path !== "/traffic")
@@ -130,7 +179,7 @@ export class ResourceSnapshots {
       // HTML reads existing snapshots only; they never start or await an AWS request.
       const row = [key, this.view(key, entry)];
       const bytes = Buffer.byteLength(JSON.stringify(row));
-      if (size + bytes > budget || resources.length >= 512) continue;
+      if (size + bytes > budget) continue;
       resources.push(row);
       size += bytes;
     }
@@ -160,67 +209,97 @@ export class ResourceSnapshots {
     this.checkAccount(key);
     let entry = this.entries.get(key);
     if (entry?.pending) {
-      const index = this.queue.findIndex((task) => task.key === key);
-      if (priority && index > 0)
-        this.queue.unshift(...this.queue.splice(index, 1));
+      if (priority) {
+        const index = this.queue.findIndex((task) => task.key === key);
+        if (index > 0) this.queue.unshift(...this.queue.splice(index, 1));
+      }
       return entry.pending;
     }
     if (!force && entry?.expires > this.now() && this.usable(key, entry))
       return this.view(key, entry);
     if (!force && entry?.expires > this.now() && entry?.error)
       throw Error(entry.error);
-    if (!this.usable(key, entry)) entry = { expires: 0 };
-    entry ||= { expires: 0 };
-    this.entries.set(key, entry);
-    if (this.entries.size > 5000) {
-      const oldest = [...this.entries].find(
-        ([k, e]) => k !== key && !e.pending,
-      );
-      if (oldest) {
-        this.entries.delete(oldest[0]);
-        this.store.deleteSnapshot(oldest[0]);
+    if (!entry && this.entries.size >= 5000) {
+      let oldest;
+      let oldestAt = Infinity;
+      for (const [saved, candidate] of this.entries) {
+        if (!candidate.pending && (candidate.at ?? 0) < oldestAt) {
+          oldest = saved;
+          oldestAt = candidate.at ?? 0;
+        }
       }
+      if (oldest === undefined)
+        throw Object.assign(Error("资源读取队列已满"), { status: 503 });
+      this.entries.delete(oldest);
+      this.store.deleteSnapshot(oldest);
     }
-    entry.pending = this.schedule(loader, key, priority)
+    if (!this.usable(key, entry)) entry = { expires: 0 };
+    this.entries.set(key, entry);
+    entry.pending = this.schedule(
+      async () => {
+        if (this.stopped || this.entries.get(key) !== entry) return;
+        const value = await loader();
+        if (
+          !this.stopped &&
+          this.entries.get(key) === entry &&
+          key.startsWith("/traffic?") &&
+          !this.usable(key, { value })
+        ) {
+          // A metric request may finish after the local day/month changed.
+          const current = await loader();
+          if (!this.usable(key, { value: current }))
+            throw Error("流量统计时段已变更，请重新加载");
+          return current;
+        }
+        return value;
+      },
+      key,
+      priority,
+    )
       .then((value) => {
+        if (this.stopped || this.entries.get(key) !== entry) return;
         const problems = [
           ...(value.errors || []).map((e) => e.message),
           ...(value.warnings || []),
         ];
         if (problems.length)
           throw Object.assign(Error(problems.join("；")), { result: value });
-        if (!this.stopped && this.entries.get(key) === entry) {
-          entry.value = value;
-          entry.error = undefined;
-          entry.at = this.now();
-          entry.expires = nextRefreshAt(this.now(), this.ttl(key));
-          const q = new URLSearchParams(key.split("?")[1]);
-          this.store.saveSnapshot(
-            key,
-            q.get("accountId"),
-            entry.at,
-            entry.expires,
-            value,
-          );
-          this.store.emit("snapshot:" + encodeURIComponent(key), { value });
+        const at = this.now();
+        const expires = nextRefreshAt(at, this.ttl(key));
+        const q = new URLSearchParams(key.split("?")[1]);
+        if (
+          !this.store.saveSnapshot(key, q.get("accountId"), at, expires, value)
+        ) {
+          this.entries.delete(key);
+          return;
         }
-        return value;
+        Object.assign(entry, { value, at, expires, error: undefined });
+        this.store.emit("snapshot:" + encodeURIComponent(key), { value });
       })
       .catch((error) => {
-        if (!this.stopped && this.entries.get(key) === entry) {
-          entry.error = scrubError(error);
-          entry.expires = nextRefreshAt(this.now());
-          if (!entry.value && error.result) entry.value = error.result;
-          this.store.emit("snapshot:" + encodeURIComponent(key), {
-            error: entry.error,
-          });
-        }
+        if (this.stopped || this.entries.get(key) !== entry) return;
+        entry.error = scrubError(error);
+        entry.expires = nextRefreshAt(this.now());
+        if (!this.usable(key, entry)) entry.value = undefined;
+        if (!entry.value && this.usable(key, { value: error.result }))
+          entry.value = error.result;
+        this.store.emit("snapshot:" + encodeURIComponent(key), {
+          error: entry.error,
+        });
         if (!entry.value) throw error;
-        return entry.value;
       })
-      .then(() => this.view(key, entry))
       .finally(() => {
         entry.pending = undefined;
+      })
+      .then(() => {
+        if (this.stopped)
+          throw Object.assign(Error("面板已停止"), { status: 503 });
+        if (this.entries.get(key) === entry) return this.view(key, entry);
+        // A mutation may have completed while this reader was waiting. Join
+        // its replacement outside the worker so the queue cannot deadlock.
+        if (this.entries.has(key)) return this.load(key);
+        this.checkAccount(key);
+        throw Object.assign(Error("资源已变更，请重新加载"), { status: 409 });
       });
     return entry.pending;
   }
@@ -240,7 +319,7 @@ export class ResourceSnapshots {
   }
   checkAccount(key) {
     const id = new URLSearchParams(key.split("?")[1]).get("accountId");
-    if (id !== "all" && !this.store.accounts().some((a) => a.id === id))
+    if (id !== "all" && !this.store.hasAccount(id))
       throw Object.assign(Error("AWS 账户不存在"), { status: 404 });
   }
   loader(key) {
@@ -297,11 +376,12 @@ export class ResourceSnapshots {
         void this.load(key).catch(() => {});
       }
   }
-  accountsChanged() {
+  accountsChanged(changedId) {
     const ids = new Set(this.store.accounts().map((a) => a.id));
     for (const key of this.entries.keys()) {
       const id = new URLSearchParams(key.split("?")[1]).get("accountId");
-      if (id === "all" || !ids.has(id)) this.entries.delete(key);
+      if (id === "all" || id === changedId || !ids.has(id))
+        this.entries.delete(key);
     }
     if (this.collecting) this.recollect = true;
     else void this.collect();
@@ -309,6 +389,8 @@ export class ResourceSnapshots {
   start() {
     // Tests with partial gateways do not start unrelated cloud work.
     if (
+      this.stopped ||
+      this.timer ||
       !["scan", "regions", "bundles", "traffic"].every(
         (name) => typeof this.gateway[name] === "function",
       )
@@ -356,6 +438,19 @@ export class ResourceSnapshots {
     this.collecting = (async () => {
       // Previously requested ranges, timezones and details remain available without a browser.
       const existing = [...this.entries.keys()];
+      const offsetsByInstance = new Map();
+      for (const saved of existing) {
+        if (!saved.startsWith("/traffic?")) continue;
+        const q = new URLSearchParams(saved.split("?")[1]);
+        const scope = JSON.stringify([
+          q.get("accountId"),
+          q.get("region"),
+          q.get("id"),
+        ]);
+        if (!offsetsByInstance.has(scope))
+          offsetsByInstance.set(scope, new Set());
+        offsetsByInstance.get(scope).add(q.get("utcOffsetMinutes"));
+      }
       const work = this.store.accounts().map(async (account) => {
         const base = { accountId: account.id, service: "lightsail" };
         const scanRegion = async (region) => {
@@ -365,9 +460,9 @@ export class ResourceSnapshots {
           if (result && !result.errors?.length && !result.snapshotError) {
             const ids = new Set(result.items.map((item) => item.id));
             for (const saved of this.entries.keys()) {
+              if (!/^\/(?:traffic|ports)\?/.test(saved)) continue;
               const p = new URLSearchParams(saved.split("?")[1]);
               if (
-                /^\/(?:traffic|ports)\?/.test(saved) &&
                 p.get("accountId") === account.id &&
                 p.get("region") === region &&
                 !ids.has(p.get("id"))
@@ -383,19 +478,11 @@ export class ResourceSnapshots {
           if (result?.items?.length) {
             tasks.push(attempt(key("/bundles", q)));
             for (const item of result.items) {
+              const scope = JSON.stringify([account.id, region, item.id]);
               const offsets = new Set([
                 String(-new Date(this.now()).getTimezoneOffset()),
+                ...(offsetsByInstance.get(scope) || []),
               ]);
-              for (const saved of existing) {
-                const p = new URLSearchParams(saved.split("?")[1]);
-                if (
-                  saved.startsWith("/traffic?") &&
-                  p.get("accountId") === account.id &&
-                  p.get("region") === region &&
-                  p.get("id") === item.id
-                )
-                  offsets.add(p.get("utcOffsetMinutes"));
-              }
               for (const offset of offsets)
                 tasks.push(
                   attempt(
@@ -411,22 +498,30 @@ export class ResourceSnapshots {
           }
           await Promise.all(tasks);
         };
-        const preferred = scanRegion(account.region);
-        const regions = await attempt(key("/regions", base));
-        if (this.stopped) return;
-        const others = [
-          ...new Set((regions?.items || []).map((r) => r.id)),
-        ].filter((r) => r !== account.region);
-        const known = others.filter(
-          (r) =>
-            this.entries.get(key("/instances", { ...base, region: r }))?.value
-              ?.items?.length,
-        );
-        await Promise.all([preferred, ...known.map(scanRegion)]);
-        if (!this.stopped)
-          await Promise.all(
-            others.filter((r) => !known.includes(r)).map(scanRegion),
+        const discover = async () => {
+          const regions = await attempt(key("/regions", base));
+          if (this.stopped) return [];
+          const others = [
+            ...new Set((regions?.items || []).map((r) => r.id)),
+          ].filter((r) => r !== account.region);
+          const known = new Set(
+            others.filter(
+              (r) =>
+                this.entries.get(key("/instances", { ...base, region: r }))
+                  ?.value?.items?.length,
+            ),
           );
+          await Promise.all([...known].map(scanRegion));
+          return others.filter((r) => !known.has(r));
+        };
+        // Observe both promises immediately. A regional storage failure may
+        // settle long before the region-list request returns.
+        const [, discovery] = await Promise.allSettled([
+          scanRegion(account.region),
+          discover(),
+        ]);
+        if (!this.stopped && discovery.status === "fulfilled")
+          await Promise.all(discovery.value.map(scanRegion));
       });
       const subscribed = existing.filter(
         (k) => !/^\/(?:instances|regions|bundles|static-ips)\?/.test(k),

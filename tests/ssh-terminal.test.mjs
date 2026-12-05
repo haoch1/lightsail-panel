@@ -2,22 +2,17 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-} from "node:fs";
-import { resolve, join } from "node:path";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
 import { Store } from "../server/store.mjs";
 import { createApp } from "../server/app.mjs";
 import { AwsGateway } from "../server/aws.mjs";
 import { accessFiles, openSsh, sshArguments } from "../server/ssh/openssh.mjs";
+import { decodePrivateKey } from "../server/security/ssh-key.mjs";
 
-const root = resolve("../aws-panel-reference");
+const root = import.meta.dirname;
 const target = {
   accountId: "ssh-qa",
   service: "lightsail",
@@ -57,8 +52,10 @@ class FakePty extends EventEmitter {
     }
   }
 }
-async function fixture(t, { delay = 0, accessDetails } = {}) {
-  mkdirSync(root, { recursive: true });
+async function fixture(
+  t,
+  { opening, accessDetails, cleanup = async () => {} } = {},
+) {
   const dir = mkdtempSync(join(root, "ssh-test-"));
   const store = new Store(dir);
   store.saveAccount(
@@ -68,6 +65,7 @@ async function fixture(t, { delay = 0, accessDetails } = {}) {
   );
   const sessions = [store.createSession(), store.createSession()];
   const terminals = [];
+  const clients = new Set();
   const secrets = accessDetails || {
     privateKey: "temporary-private-secret",
     certKey: "temporary-certificate-secret",
@@ -76,11 +74,12 @@ async function fixture(t, { delay = 0, accessDetails } = {}) {
     store,
     { instanceAccessDetails: async () => secrets },
     {
-      sshOpener: async (details, size) => {
+      sshOpener: async (details, size, { onError }) => {
         assert.equal(details, secrets);
         if (accessDetails) accessFiles(details);
-        await new Promise((r) => setTimeout(r, delay));
+        await opening;
         const terminal = new FakePty();
+        terminal.on("error", onError);
         terminals.push(terminal);
         terminal.sizes.push([size.cols, size.rows]);
         setTimeout(() => {
@@ -94,7 +93,7 @@ async function fixture(t, { delay = 0, accessDetails } = {}) {
           username: "admin",
           host: "198.51.100.10",
           marker: "\x1eREADY\x1f",
-          cleanup: async () => {},
+          cleanup,
         };
       },
     },
@@ -126,6 +125,8 @@ async function fixture(t, { delay = 0, accessDetails } = {}) {
       { headers: { origin, cookie: `panel_session=${session.token}` } },
     );
     const received = [];
+    clients.add(ws);
+    ws.once("close", () => clients.delete(ws));
     ws.on("message", (data) => received.push(JSON.parse(data)));
     await once(ws, "open");
     ws.send(
@@ -134,7 +135,15 @@ async function fixture(t, { delay = 0, accessDetails } = {}) {
     return { ws, received };
   };
   t.after(async () => {
-    app.locals.ssh.close();
+    await app.locals.ssh.close();
+    // The server has drained. A Windows client may still be waiting for TCP FIN.
+    await Promise.all(
+      Array.from(clients, (ws) => {
+        const closed = once(ws, "close");
+        ws.terminate();
+        return closed;
+      }),
+    );
     await new Promise((r) => server.close(r));
     store.close();
     assert.ok(dir.startsWith(root + "/") || dir.startsWith(root + "\\"));
@@ -224,6 +233,8 @@ test("SSH certificate details remain server-side; marker fragments, input, contr
   ws.close();
   await waitFor(() => f.terminals[0].killed);
   assert.equal(f.app.locals.ssh.connections.size, 0);
+  assert.equal(f.terminals[0].listenerCount("data"), 0);
+  assert.equal(f.terminals[0].listenerCount("exit"), 0);
 });
 
 test("SSH ticket belongs to its issuing session; expiry and logout terminate active terminals", async (t) => {
@@ -243,13 +254,94 @@ test("SSH ticket belongs to its issuing session; expiry and logout terminate act
 });
 
 test("closing SSH while credentials/connect are pending cannot leave an orphan terminal", async (t) => {
-  const f = await fixture(t, { delay: 60 });
+  let cleaned = 0;
+  const opening = Promise.withResolvers();
+  t.after(() => opening.resolve());
+  const f = await fixture(t, {
+    opening: opening.promise,
+    cleanup: async () => {
+      cleaned++;
+    },
+  });
   const { ws } = await f.connect(await f.ticket());
-  await new Promise((r) => setTimeout(r, 15));
+  await waitFor(() => f.app.locals.ssh.pending.size);
   ws.close();
-  await waitFor(() => f.terminals.length && f.terminals[0].killed);
+  await waitFor(() => !f.app.locals.ssh.connections.size);
+  const stop = f.app.locals.ssh.close();
+  opening.resolve();
+  await stop;
+  assert.ok(f.terminals[0].killed);
+  assert.equal(cleaned, 1);
   assert.equal(f.app.locals.ssh.connections.size, 0);
 });
+
+test("SSH shutdown waits for temporary key removal even without a PTY exit event", async (t) => {
+  const cleanup = Promise.withResolvers();
+  t.after(() => cleanup.resolve());
+  let cleaning = false;
+  const f = await fixture(t, {
+    cleanup: async () => {
+      cleaning = true;
+      await cleanup.promise;
+    },
+  });
+  const { received } = await f.connect(await f.ticket());
+  await waitFor(() => received.some((m) => m.type === "ready"));
+  f.terminals[0].kill = () => {
+    f.terminals[0].killed = true;
+  };
+  let closed = false;
+  const stop = f.app.locals.ssh.close().then(() => {
+    closed = true;
+  });
+  await Promise.resolve();
+  cleanup.resolve();
+  assert.ok(cleaning && !closed);
+  await stop;
+  assert.ok(f.terminals[0].killed);
+  assert.equal(f.terminals[0].listenerCount("data"), 0);
+  assert.equal(f.terminals[0].listenerCount("exit"), 0);
+  assert.throws(() => f.app.locals.ssh.issue(target, {}), { status: 503 });
+});
+
+test("deleting an account during PTY setup prevents the terminal from becoming ready", async (t) => {
+  const opening = Promise.withResolvers();
+  t.after(() => opening.resolve());
+  const f = await fixture(t, { opening: opening.promise });
+  const { received } = await f.connect(await f.ticket());
+  await waitFor(() => f.app.locals.ssh.pending.size);
+  f.store.deleteAccount(target.accountId);
+  opening.resolve();
+  await waitFor(() => received.some((m) => m.type === "error"));
+  assert.ok(f.terminals[0].killed);
+  assert.ok(!received.some((m) => m.type === "ready"));
+});
+
+test("terminal I/O failure closes the connection and keeps native error details server-side", async (t) => {
+  const f = await fixture(t);
+  const { ws, received } = await f.connect(await f.ticket());
+  await waitFor(() => received.some((m) => m.type === "ready"));
+  const closed = once(ws, "close");
+  f.terminals[0].emit("error", Error("native detail"));
+  await closed;
+  assert.ok(f.terminals[0].killed);
+  assert.match(received.find((m) => m.type === "error").message, /连接已中断/);
+  assert.ok(!JSON.stringify(received).includes("native detail"));
+});
+
+test(
+  "SSH shutdown releases a terminal even when its peer pauses before the closing handshake",
+  { timeout: 5000 },
+  async (t) => {
+    const f = await fixture(t);
+    const { ws, received } = await f.connect(await f.ticket());
+    await waitFor(() => received.some((m) => m.type === "ready"));
+    ws.pause();
+    await f.app.locals.ssh.close();
+    assert.equal(f.app.locals.ssh.wss.clients.size, 0);
+    assert.ok(f.terminals[0].killed);
+  },
+);
 
 test("SSH connection rejection updates its original processing entry with the failure reason", async (t) => {
   const f = await fixture(t);
@@ -345,7 +437,6 @@ test("SSH websocket reaches the terminal when AWS omits expiresAt", async (t) =>
 });
 
 test("OpenSSH uses pinned host keys and certificate auth, ignores ambient config, and removes temporary keys", async (t) => {
-  mkdirSync(root, { recursive: true });
   const dir = mkdtempSync(join(root, "ssh-files-test-"));
   t.after(() => {
     assert.ok(dir.startsWith(root + "/") || dir.startsWith(root + "\\"));
@@ -400,7 +491,10 @@ test("OpenSSH uses pinned host keys and certificate auth, ignores ambient config
   );
   assert.match(config, /batchmode yes/);
   assert.match(config, /stricthostkeychecking true/);
-  fake.kill();
+  fake.emit("error", Error("native failure"));
+  assert.ok(fake.killed);
+  fake.emit("error", Error("late native failure"));
+  assert.equal(opened.cleanup(), opened.cleanup());
   await opened.cleanup();
   assert.deepEqual(readdirSync(dir), []);
   assert.throws(() => accessFiles({ ...details, hostKeys: [] }), /主机密钥/);
@@ -412,4 +506,24 @@ test("OpenSSH uses pinned host keys and certificate auth, ignores ambient config
     () => accessFiles({ ...details, expiresAt: new Date(0) }),
     /已到期/,
   );
+});
+
+test("OpenSSH spawn failure removes files and reports missing clients without credential contents", async (t) => {
+  const dir = mkdtempSync(join(root, "ssh-spawn-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await assert.rejects(
+    openSsh(
+      credentials(),
+      { cols: 80, rows: 24 },
+      {
+        directory: dir,
+        spawnPty() {
+          throw Object.assign(Error("missing"), { code: "ENOENT" });
+        },
+      },
+    ),
+    /未安装 OpenSSH/,
+  );
+  assert.deepEqual(readdirSync(dir), []);
+  assert.throws(() => decodePrivateKey({}), { status: 502 });
 });

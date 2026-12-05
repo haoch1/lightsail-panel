@@ -9,7 +9,7 @@ export default function InstanceAddresses({
 }) {
   return (
     <div className="instance-addresses">
-      <div>
+      <div className="ipv4-address">
         <span>IPv4</span>
         <CopyText text={instance.publicIp} toast={toast} />
       </div>

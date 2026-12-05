@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createPrivateKey, generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { createApp } from "../server/app.mjs";
 import { AwsGateway } from "../server/aws.mjs";
@@ -13,8 +13,7 @@ import {
 } from "../src/features/firewall/presets.ts";
 import { defaultStartupScript } from "../src/features/launch/default-script.ts";
 function fixture(t) {
-  const root = resolve("../aws-panel-reference");
-  mkdirSync(root, { recursive: true });
+  const root = import.meta.dirname;
   const dir = mkdtempSync(join(root, "feature-test-"));
   const store = new Store(dir);
   const account = store.saveAccount(
@@ -318,7 +317,7 @@ test("IPv6 changes preserve IPv4 plans and require explicit acceptance for IPv6-
 test("removed billing, snapshot and DNS APIs return 404", async (t) => {
   const { store } = fixture(t);
   const server = createApp(store, new AwsGateway(store), {
-    dist: resolve("../aws-panel-reference/no-dist"),
+    dist: join(import.meta.dirname, "no-dist"),
   }).listen(0, "127.0.0.1");
   await new Promise((r) => server.once("listening", r));
   t.after(() => new Promise((r) => server.close(r)));
@@ -471,7 +470,7 @@ test("SSH private-key download requires a session and CSRF, bypasses cache, vali
     },
   };
   const server = createApp(store, gateway, {
-    dist: resolve("../aws-panel-reference/no-dist"),
+    dist: join(import.meta.dirname, "no-dist"),
   }).listen(0, "127.0.0.1");
   await new Promise((r) => server.once("listening", r));
   t.after(() => new Promise((r) => server.close(r)));

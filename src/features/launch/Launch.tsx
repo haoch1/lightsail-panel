@@ -2,7 +2,7 @@ import { Form } from "../../components/ui/Form";
 import { compareImages } from "../../../shared/images";
 import { regionLabel } from "../../../shared/regions";
 import { CirclePlus } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Catalog, PortInfo } from "../../../shared/types";
 import { useApi, usePanel } from "../../app/context";
 import {
@@ -10,6 +10,7 @@ import {
   ErrorBox,
   Field,
   Modal,
+  PageHeader,
   PendingButton,
   RefreshButton,
 } from "../../components/ui";
@@ -65,23 +66,33 @@ export default function Launch() {
       setAccount(panel.accounts[0].id);
     }
   }, [panel.accountId, panel.accounts.length]);
-  const images = [...(catalog.data?.images || [])].sort(compareImages);
-  const selectedImage = images.find((x) => x.id === chosenImage) || images[0];
+  const images = useMemo(
+    () => [...(catalog.data?.images || [])].sort(compareImages),
+    [catalog.data?.images],
+  );
+  const selectedImage = useMemo(
+    () => images.find((x) => x.id === chosenImage) || images[0],
+    [images, chosenImage],
+  );
   const imageId = selectedImage?.id || "";
   const platform = selectedImage?.platform;
-  const types =
-    catalog.data?.types.filter(
-      (x) =>
-        isGeneralBundle(x) &&
-        (!platform || !x.platforms?.length || x.platforms.includes(platform)) &&
-        (!selectedImage?.minPower ||
-          !x.power ||
-          x.power >= selectedImage.minPower) &&
-        (network === "ipv6" ? x.ipv4 === false : x.ipv4 !== false),
-    ) || [];
-  const instanceType = types.some((x) => x.id === chosenType)
-    ? chosenType
-    : types[0]?.id || "";
+  const minPower = selectedImage?.minPower;
+  const types = useMemo(
+    () =>
+      catalog.data?.types.filter(
+        (x) =>
+          isGeneralBundle(x) &&
+          (!platform || !x.platforms?.length || x.platforms.includes(platform)) &&
+          (!minPower || !x.power || x.power >= minPower) &&
+          (network === "ipv6" ? x.ipv4 === false : x.ipv4 !== false),
+      ) || [],
+    [catalog.data?.types, platform, minPower, network],
+  );
+  const selectedBundle = useMemo(
+    () => types.find((x) => x.id === chosenType) || types[0],
+    [types, chosenType],
+  );
+  const instanceType = selectedBundle?.id || "";
   const body = {
     accountId,
     region,
@@ -122,19 +133,17 @@ export default function Launch() {
   }
   return (
     <div className="launch-page">
-      <div className="page-heading">
-        <div>
-          <h1>
-            <CirclePlus size={20} />
-            创建 Lightsail 实例
-          </h1>
-        </div>
-        <RefreshButton
-          loading={catalog.loading}
-          onClick={catalog.refresh}
-          text="刷新目录"
-        />
-      </div>
+      <PageHeader
+        title="创建 Lightsail 实例"
+        icon={CirclePlus}
+        actions={
+          <RefreshButton
+            loading={catalog.loading}
+            onClick={catalog.refresh}
+            text="刷新目录"
+          />
+        }
+      />
       {!panel.accounts.length ? (
         <Empty
           title="先添加 AWS 账户"
@@ -445,9 +454,7 @@ export default function Launch() {
             </div>
             <div>
               <dt>系统</dt>
-              <dd>
-                {catalog.data?.images.find((i) => i.id === imageId)?.name}
-              </dd>
+              <dd>{selectedImage?.name}</dd>
             </div>
             <div>
               <dt>可用区</dt>
@@ -455,11 +462,7 @@ export default function Launch() {
             </div>
             <div>
               <dt>套餐</dt>
-              <dd>
-                {types.find((t) => t.id === instanceType)
-                  ? bundleLabel(types.find((t) => t.id === instanceType)!)
-                  : "—"}
-              </dd>
+              <dd>{selectedBundle ? bundleLabel(selectedBundle) : "—"}</dd>
             </div>
             <div>
               <dt>网络</dt>

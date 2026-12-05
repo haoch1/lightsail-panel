@@ -17,28 +17,39 @@ export function aggregateTraffic(series, { start, end, utcOffsetMinutes = 0 }) {
   const daily = new Map();
   const totals = { inbound: null, outbound: null, combined: null };
   const samples = { inbound: 0, outbound: 0 };
+  const startMs = start.getTime(),
+    endMs = end.getTime();
+  const offsetMs = utcOffsetMinutes * 60_000;
   ["inbound", "outbound"].forEach((field, index) => {
     const seen = new Set();
     for (const point of series[index] || []) {
-      const at = new Date(point.timestamp);
+      const at =
+        point.timestamp instanceof Date
+          ? point.timestamp.getTime()
+          : new Date(point.timestamp).getTime();
       if (
         !Number.isFinite(point.sum) ||
         point.sum < 0 ||
-        !Number.isFinite(at.getTime()) ||
-        at < start ||
-        at >= end ||
-        seen.has(at.getTime())
+        !Number.isFinite(at) ||
+        at < startMs ||
+        at >= endMs ||
+        seen.has(at)
       )
         continue;
-      seen.add(at.getTime());
+      seen.add(at);
       totals[field] = (totals[field] ?? 0) + point.sum;
       samples[field]++;
-      const date = new Date(at.getTime() + utcOffsetMinutes * 60000)
-        .toISOString()
-        .slice(0, 10);
-      const row = daily.get(date) || { date, inbound: null, outbound: null };
+      const day = Math.floor((at + offsetMs) / 86_400_000);
+      let row = daily.get(day);
+      if (!row) {
+        row = {
+          date: new Date(day * 86_400_000).toISOString().slice(0, 10),
+          inbound: null,
+          outbound: null,
+        };
+        daily.set(day, row);
+      }
       row[field] = (row[field] ?? 0) + point.sum;
-      daily.set(date, row);
     }
   });
   if (totals.inbound !== null && totals.outbound !== null)

@@ -1,7 +1,7 @@
 import { Form } from "../../components/ui/Form";
 import { regionLabel } from "../../../shared/regions";
 import { Globe, Plus } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { ScopedStaticIp } from "../../../shared/types";
 import { usePanel } from "../../app/context";
 import ScanNotices from "../../components/ScanNotices";
@@ -15,6 +15,7 @@ import {
   ErrorBox,
   Field,
   Modal,
+  PageHeader,
   PendingButton,
   RefreshButton,
 } from "../../components/ui";
@@ -26,17 +27,21 @@ import { useOperationJobs } from "../../hooks/useResourceUpdates";
 export default function StaticIps() {
   const panel = usePanel();
   const jobs = useOperationJobs();
+  const pendingKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const job of jobs) {
+      if (job.status !== "pending") continue;
+      if (job.targetInstance)
+        keys.add(`${job.accountId}:${job.region}:${job.targetInstance}`);
+      for (const item of job.instances)
+        keys.add(`${job.accountId}:${job.region}:${item.name}`);
+    }
+    return keys;
+  }, [jobs]);
   const pending = (ip: ScopedStaticIp) =>
-    jobs.some(
-      (job) =>
-        job.status === "pending" &&
-        job.accountId === ip.accountId &&
-        job.region === ip.region &&
-        ((!!ip.attachedTo && job.targetInstance === ip.attachedTo) ||
-          job.instances.some(
-            (item) => item.name === ip.name || item.name === ip.attachedTo,
-          )),
-    );
+    pendingKeys.has(`${ip.accountId}:${ip.region}:${ip.name}`) ||
+    (!!ip.attachedTo &&
+      pendingKeys.has(`${ip.accountId}:${ip.region}:${ip.attachedTo}`));
   const { accountId, region, accounts } = panel;
   const scope = { accountId, region, accounts };
   const data = useResourceScan(scope, staticIpSource);
@@ -89,29 +94,28 @@ export default function StaticIps() {
   };
   return (
     <>
-      <div className="page-heading">
-        <div>
-          <h1>
-            <Globe size={20} />
-            静态 IP
-          </h1>
-        </div>
-        <div className="row-actions">
-          <RefreshButton
-            text="刷新"
-            onClick={data.refresh}
-            loading={data.loading}
-          />
-          <button
-            className="button primary"
-            disabled={!panel.accounts.length}
-            onClick={() => open("allocate")}
-          >
-            <Plus size={15} />
-            分配静态 IP
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        title="静态 IP"
+        icon={Globe}
+        actions={
+          <>
+            <RefreshButton
+              text="刷新"
+              onClick={data.refresh}
+              loading={data.loading}
+            />
+            <button
+              type="button"
+              className="button primary"
+              disabled={!panel.accounts.length}
+              onClick={() => open("allocate")}
+            >
+              <Plus size={15} aria-hidden="true" />
+              分配静态 IP
+            </button>
+          </>
+        }
+      />
       <ScanNotices scan={data.data} />
       <LaunchNetworkStatus resource="static-ips" />
       <div className="table-wrap">

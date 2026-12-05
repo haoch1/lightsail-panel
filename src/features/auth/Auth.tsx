@@ -21,7 +21,7 @@ export default function Auth({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   return (
-    <div className="auth-wrap">
+    <div className="auth-page">
       <div className="auth-card">
         <div className="auth-brand">
           <BrandMark variant="lightsail" size={34} />

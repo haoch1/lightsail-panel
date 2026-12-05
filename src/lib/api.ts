@@ -104,8 +104,12 @@ export async function api<T = any>(
   path: string,
   body?: unknown,
   method?: string,
+  options?: { signal?: AbortSignal },
 ): Promise<T> {
   const requestMethod = method || (body === undefined ? "GET" : "POST");
+  if (options?.signal?.aborted) {
+    throw new DOMException("Request aborted", "AbortError");
+  }
   if (
     demo &&
     !path.startsWith("/auth") &&
@@ -113,15 +117,29 @@ export async function api<T = any>(
     !path.startsWith("/login")
   ) {
     const { demoApi } = await import("../demo");
+    if (options?.signal?.aborted) {
+      throw new DOMException("Request aborted", "AbortError");
+    }
     const data = await demoApi(path, body, method);
+    if (options?.signal?.aborted) {
+      throw new DOMException("Request aborted", "AbortError");
+    }
     if (requestMethod !== "GET") changed(path, body);
     return data;
   }
+  const timeoutSignal = AbortSignal.timeout(
+    path.startsWith("/auth") ? 10000 : 120000,
+  );
+  const signal = options?.signal
+    ? typeof AbortSignal.any === "function"
+      ? AbortSignal.any([timeoutSignal, options.signal])
+      : options.signal
+    : timeoutSignal;
   let result: Response;
   try {
     result = await fetch("/api" + path, {
       method: requestMethod,
-      signal: AbortSignal.timeout(path.startsWith("/auth") ? 10000 : 120000),
+      signal,
       credentials: "same-origin",
       headers: {
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -130,6 +148,9 @@ export async function api<T = any>(
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch (error) {
+    if (options?.signal?.aborted) {
+      throw error;
+    }
     // The server may have accepted a mutation before the response was lost.
     if (requestMethod !== "GET" && mutationUpdate(path, body))
       changed(path, body);

@@ -7,7 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
 import { createApp } from "../server/app.mjs";
 import {
@@ -19,8 +19,7 @@ import {
 } from "../server/aws.mjs";
 import { Store } from "../server/store.mjs";
 import * as V from "../server/validation.mjs";
-const root = resolve("../aws-panel-reference");
-mkdirSync(root, { recursive: true });
+const root = import.meta.dirname;
 function fixture(t) {
   const dir = mkdtempSync(join(root, "panel-test-"));
   const store = new Store(dir);
@@ -125,12 +124,28 @@ test("Lightsail rotation restores the previous binding if new attachment fails",
   );
   const g = new AwsGateway(store),
     calls = [];
+  const previous = {
+    name: "external-old",
+    isAttached: true,
+    attachedTo: "server",
+  };
   g.send = async (_a, _s, _r, c, p) => {
     calls.push({ c, p });
-    if (c === "GetStaticIps")
-      return { staticIps: [{ name: "external-old", attachedTo: "server" }] };
+    if (c === "GetStaticIps") return { staticIps: [previous] };
+    if (c === "GetStaticIp")
+      return {
+        staticIp: p.staticIpName === previous.name
+          ? previous
+          : { name: p.staticIpName, isAttached: false },
+      };
+    if (c === "DetachStaticIp") {
+      previous.isAttached = false;
+      previous.attachedTo = undefined;
+    }
     if (c === "AttachStaticIp" && p.staticIpName !== "external-old")
-      throw Error("attachment failed");
+      throw Object.assign(Error("attachment failed"), {
+        $metadata: { httpStatusCode: 400 },
+      });
     return {};
   };
   await assert.rejects(

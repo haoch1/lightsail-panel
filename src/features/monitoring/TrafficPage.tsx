@@ -4,12 +4,13 @@ import { ArrowDownUp } from "lucide-react";
 import { useState } from "react";
 import type { Scan } from "../../../shared/types";
 import { usePanel } from "../../app/context";
-import { Empty, Field } from "../../components/ui";
+import { Empty, Field, PageHeader } from "../../components/ui";
 import Select from "../../components/ui/Select";
 import Traffic from "./Traffic";
+
 export default function TrafficPage() {
-  const p = usePanel(),
-    [selected, setSelected] = useState("");
+  const p = usePanel();
+  const [selected, setSelected] = useState("");
   const scan = useInstances(p);
   const key = (i: Scan["items"][number]) =>
     [i.accountId, i.region, i.id].join(":");
@@ -18,14 +19,7 @@ export default function TrafficPage() {
   const initialLoading = scan.loading && !instance;
   return (
     <>
-      <div className="page-heading">
-        <div>
-          <h1>
-            <ArrowDownUp size={20} />
-            流量统计
-          </h1>
-        </div>
-      </div>
+      <PageHeader title="流量统计" icon={ArrowDownUp} />
       <section className="resource-picker">
         <Field label="实例">
           <Select

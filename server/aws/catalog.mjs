@@ -10,7 +10,24 @@ export async function regions(
   if (service !== "lightsail") throw error("此面板仅支持 Lightsail");
   const cacheKey = `${account.id}:${endpointRegion}`;
   const cached = gateway.regionCache.get(cacheKey);
-  if (cached && cached.expires > Date.now()) return cached.regions;
+  if (cached && (cached.pending || cached.expires > Date.now()))
+    return cached.promise;
+  const entry = { accountId: account.id, pending: true };
+  gateway.regionCache.set(cacheKey, entry);
+  entry.promise = fetchRegions(gateway, account, endpointRegion);
+  try {
+    const regions = await entry.promise;
+    entry.pending = false;
+    entry.expires = Date.now() + 15 * 60_000;
+    return regions;
+  } catch (e) {
+    if (gateway.regionCache.get(cacheKey) === entry)
+      gateway.regionCache.delete(cacheKey);
+    throw e;
+  }
+}
+
+async function fetchRegions(gateway, account, endpointRegion) {
   const result = await gateway.send(
     account,
     "lightsail",
@@ -18,7 +35,7 @@ export async function regions(
     "GetRegions",
     { includeAvailabilityZones: true },
   );
-  const regions = (result.regions || [])
+  return (result.regions || [])
     .map((x) => ({
       id: x.name,
       name: x.displayName || x.name,
@@ -27,11 +44,6 @@ export async function regions(
         .map((z) => z.zoneName),
     }))
     .sort((a, b) => a.id.localeCompare(b.id));
-  gateway.regionCache.set(cacheKey, {
-    regions,
-    expires: Date.now() + 15 * 60000,
-  });
-  return regions;
 }
 
 export async function catalog(gateway, accountId, service, region) {
@@ -49,7 +61,7 @@ export async function catalog(gateway, accountId, service, region) {
       "nextPageToken",
       "pageToken",
     ),
-    bundles(gateway, accountId, service, region),
+    readBundles(gateway, account, region),
     gateway.regions(account, service, region),
   ]);
   return {
@@ -82,10 +94,13 @@ export async function catalog(gateway, accountId, service, region) {
 
 export async function bundles(gateway, accountId, service, region) {
   if (service !== "lightsail") throw error("此面板仅支持 Lightsail");
-  const account = gateway.store.account(accountId);
+  return readBundles(gateway, gateway.store.account(accountId), region);
+}
+
+async function readBundles(gateway, account, region) {
   const types = await paginate(
     (p) =>
-      gateway.send(account, service, region, "GetBundles", {
+      gateway.send(account, "lightsail", region, "GetBundles", {
         ...p,
         includeInactive: false,
       }),

@@ -1,6 +1,7 @@
-.modal.account-manager-modal.account-view-add,
-.modal.account-manager-modal.account-view-remove {
-  width: 560px;
+@media (min-width: 601px) {
+  .modal.account-manager-modal:is(.account-view-add, .account-view-remove) {
+    width: min(560px, 100%);
+  }
 }
 .modal.account-view-list .account-table {
   max-height: 400px;
@@ -10,5 +11,5 @@
   top: 0;
 }
 .details .copy-text svg {
-  margin-top: 3px;
+  align-self: center;
 }

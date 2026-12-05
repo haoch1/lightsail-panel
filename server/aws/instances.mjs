@@ -35,24 +35,27 @@ export async function instances(gateway, account, service, region) {
 
 export async function scan(gateway, accountIds, service, region) {
   if (service !== "lightsail") throw error("此面板仅支持 Lightsail");
-  const accounts = accountIds.map((id) => gateway.store.account(id));
-  const work = [];
+  const accounts = [...new Set(accountIds)].map((id) =>
+    gateway.store.account(id),
+  );
   const errors = [];
-  for (const account of accounts) {
+  const groups = await mapLimit(accounts, 4, async (account) => {
     try {
       const regions =
         region === "all"
           ? await gateway.regions(account, service)
           : [{ id: region }];
-      work.push(...regions.map((r) => ({ account, region: r.id })));
+      return regions.map((r) => ({ account, region: r.id }));
     } catch (e) {
       errors.push({
         account: account.name,
         region: account.region,
         message: scrubError(e),
       });
+      return [];
     }
-  }
+  });
+  const work = groups.flat();
   const rows = await mapLimit(work, 4, async ({ account, region }) => {
     try {
       return await gateway.instances(account, service, region);
@@ -194,11 +197,11 @@ export async function waitLightsail(gateway, account, region, operations = []) {
           .then((r) => r.operation),
       ),
     );
-    if (ops.some((o) => ["Failed"].includes(o?.status)))
-      throw error(
-        ops.find((o) => o?.status === "Failed")?.errorDetails ||
-          "Lightsail 操作失败",
-      );
+    const failed = ops.find((o) => o?.status === "Failed");
+    if (failed)
+      throw Object.assign(error(failed.errorDetails || "Lightsail 操作失败"), {
+        operationFailed: true,
+      });
     if (
       ops.length === ids.length &&
       ops.every((o) => ["Succeeded", "Completed"].includes(o?.status))

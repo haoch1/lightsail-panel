@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { Store } from "../server/store.mjs";
@@ -9,8 +9,7 @@ import { routeContext } from "../server/http/context.mjs";
 import { createApp } from "../server/app.mjs";
 
 function fixture(t) {
-  const root = resolve("../90_临时/lightsail-panel-audit");
-  mkdirSync(root, { recursive: true });
+  const root = import.meta.dirname;
   const dir = mkdtempSync(join(root, "lifecycle-"));
   let store = new Store(dir);
   const account = store.saveAccount({ name: "test", region: "us-east-1" }, {});

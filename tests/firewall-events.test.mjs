@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { AwsGateway } from "../server/aws.mjs";
 import { Store } from "../server/store.mjs";
 import { createApp } from "../server/app.mjs";
@@ -24,8 +24,7 @@ const all = {
 };
 const tcp = { ...all, protocol: "tcp" };
 function fixture(t) {
-  const root = resolve("../90_临时/lightsail-panel-polish");
-  mkdirSync(root, { recursive: true });
+  const root = import.meta.dirname;
   const dir = mkdtempSync(join(root, "test-"));
   const store = new Store(dir);
   const account = store.saveAccount(

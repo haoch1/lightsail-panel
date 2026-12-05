@@ -11,6 +11,19 @@ export class ReadCache {
     const previous = this.entries.get(key);
     if (previous?.pending || (!force && previous?.expires > this.now()))
       return previous.promise;
+    if (!previous && this.entries.size >= 5000) {
+      let evicted = false;
+      for (const [oldKey, old] of this.entries) {
+        if (old.pending) continue;
+        this.entries.delete(oldKey);
+        evicted = true;
+        break;
+      }
+      if (!evicted)
+        return Promise.reject(
+          Object.assign(Error("资源读取队列已满"), { status: 503 }),
+        );
+    }
     const entry = { pending: true, expires: 0 };
     entry.promise = Promise.resolve()
       .then(loader)
@@ -32,8 +45,6 @@ export class ReadCache {
           throw error;
         },
       );
-    if (this.entries.size >= 5000)
-      this.entries.delete(this.entries.keys().next().value);
     this.entries.set(key, entry);
     return entry.promise;
   }

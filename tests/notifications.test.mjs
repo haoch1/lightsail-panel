@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { Store } from "../server/store.mjs";
@@ -20,11 +19,9 @@ import {
   dailyNotificationSummary,
 } from "../shared/notifications.ts";
 import { regionFlag, regionNames } from "../shared/regions.ts";
+import { trafficRange } from "../shared/traffic.mjs";
 
-const root =
-  process.platform === "win32"
-    ? "C:/Users/haochi/Documents/Codex/Temp/lightsail-settings-tests"
-    : join(tmpdir(), "lightsail-settings-tests");
+const root = import.meta.dirname;
 const token = "123456789:" + "a".repeat(35);
 const input = (patch = {}) => {
   const { telegramConfigured, ...defaults } =
@@ -41,7 +38,6 @@ const input = (patch = {}) => {
   };
 };
 function fixture(t, options = {}) {
-  mkdirSync(root, { recursive: true });
   const dir = mkdtempSync(join(root, "notify-"));
   let store = new Store(dir),
     service = new Notifications(store, options),
@@ -141,6 +137,231 @@ test("only confirmed resource outcomes notify once; submitted operations and SSH
   f.store.updateAudit(stop, { status: "failed", detail: "停止请求被拒绝" });
   assert.equal(f.service.records()[0].type, "traffic-stop");
   assert.match(f.service.records()[0].title, /失败/);
+});
+
+test("malformed API addresses report validation issues and disabled categories skip resource lookups", (t) => {
+  const f = fixture(t);
+  assert.equal(
+    notificationInput.safeParse(input({ apiBase: "invalid" })).success,
+    false,
+  );
+  f.service.update(input({ events: ["daily"] }));
+  const prepare = f.store.prepare.bind(f.store);
+  f.store.prepare = (sql) => {
+    assert.doesNotMatch(sql, /FROM (launch_network|resource_snapshots)/i);
+    return prepare(sql);
+  };
+  f.service.audit({
+    id: "row",
+    status: "success",
+    action: "start",
+    target: "web",
+  });
+  assert.deepEqual(f.service.records(), []);
+});
+
+test("confirmed automatic restarts honor the existing traffic-stop subscription without stale stop usage", (t) => {
+  const f = fixture(t);
+  const account = f.store.saveAccount({ name: "QA", region: "us-east-1" }, {});
+  f.store.saveTrafficLimit({
+    key: "rule",
+    accountId: account.id,
+    region: "us-east-1",
+    id: "web",
+    enabled: true,
+    thresholdPercent: 90,
+    usedBytes: 95 * 1024 ** 3,
+    allowanceBytes: 100 * 1024 ** 3,
+  });
+  f.service.update(input({ events: ["traffic-stop"] }));
+  const id = f.store.audit({
+    account: account.id,
+    action: "traffic-auto-start",
+    target: "web",
+    status: "submitted",
+  });
+  assert.equal(f.service.records().length, 0);
+  f.store.updateAudit(id, {
+    status: "success",
+    detail: "新计费月实例状态已确认：运行中",
+  });
+  f.store.updateAudit(id, { status: "success", detail: "重复状态" });
+  assert.equal(f.service.records().length, 1);
+  const record = f.service.records()[0];
+  assert.equal(record.type, "traffic-stop");
+  assert.equal(record.region, "us-east-1");
+  assert.match(record.title, /流量恢复自动开机成功/);
+  assert.match(record.message, /新计费月实例状态已确认：运行中/);
+  assert.equal(record.usage, undefined);
+  assert.doesNotMatch(formatNotification(record, true), /本月流量/);
+  f.service.update(input({ events: ["operation-success"] }));
+  f.store.audit({
+    action: "traffic-auto-start",
+    target: "web",
+    status: "success",
+  });
+  assert.equal(f.service.records().length, 1);
+});
+
+test("legacy notification baselines discard ignored query fields while retaining monitoring state", (t) => {
+  const f = fixture(t);
+  const account = f.store.saveAccount({ name: "QA", region: "us-east-1" }, {});
+  const canonical =
+    "snapshot:" +
+    snapshotKey("/instances", {
+      accountId: account.id,
+      region: account.region,
+    });
+  const legacy = canonical + "&secret=discard";
+  f.service.state(legacy, { error: true });
+  f.service.state("daily:UTC", { date: "2026-11-03" });
+  f.reopen();
+  assert.equal(f.service.state(legacy), undefined);
+  assert.deepEqual(f.service.state(canonical), { error: true });
+  assert.deepEqual(f.service.state("daily:UTC"), { date: "2026-11-03" });
+});
+
+test("canceling a notification batch during delivery cannot resurrect queued retries", async (t) => {
+  const wait = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let sends = 0;
+  const f = fixture(t, {
+    send: async () => {
+      sends++;
+      entered.resolve();
+      await wait.promise;
+      throw Error("temporary failure");
+    },
+  });
+  f.service.update(input());
+  for (const key of ["first", "second"])
+    f.service.enqueue("status", key, key, key);
+  const sending = f.service.tick();
+  await entered.promise;
+  f.service.update(input({ events: [] }));
+  f.service.update(input());
+  wait.resolve();
+  await sending;
+  assert.equal(sends, 1);
+  assert.deepEqual(
+    f.service.records().map((item) => item.status),
+    ["skipped", "skipped"],
+  );
+});
+
+test("graceful drain records the accepted delivery and leaves the next item queued", async (t) => {
+  const entered = Promise.withResolvers(),
+    sent = Promise.withResolvers();
+  let sends = 0;
+  const f = fixture(t, {
+    send: () => {
+      sends++;
+      entered.resolve();
+      return sent.promise;
+    },
+  });
+  f.service.update(input());
+  for (const key of ["first", "second"])
+    f.service.enqueue("status", key, key, key);
+  const sending = f.service.tick();
+  await entered.promise;
+  const drained = f.service.drain();
+  sent.resolve();
+  await drained;
+  await sending;
+  f.reopen();
+  assert.equal(sends, 1);
+  assert.deepEqual(
+    f.service
+      .records()
+      .map((item) => item.status)
+      .sort(),
+    ["queued", "sent"],
+  );
+});
+
+test("post-delivery audit failure does not requeue a successful notification", async (t) => {
+  let sends = 0;
+  const f = fixture(t, {
+    send: async () => {
+      sends++;
+    },
+  });
+  f.service.update(input());
+  f.service.enqueue("status", "one", "one", "one");
+  f.store.audit = () => {
+    throw Error("storage failed");
+  };
+  await assert.rejects(f.service.tick(), /storage failed/);
+  await f.service.tick();
+  assert.equal(f.service.records()[0].status, "sent");
+  assert.equal(sends, 1);
+});
+
+test("a Telegram acceptance arriving after cancellation is recorded once", async (t) => {
+  const wait = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  let sends = 0;
+  const f = fixture(t, {
+    send: () => {
+      sends++;
+      entered.resolve();
+      return wait.promise;
+    },
+  });
+  f.service.update(input());
+  for (const key of ["sent", "pending"])
+    f.service.enqueue("status", key, key, key);
+  const sending = f.service.tick();
+  await entered.promise;
+  f.service.update(input({ events: [] }));
+  wait.resolve();
+  await sending;
+  assert.equal(sends, 1);
+  const records = f.service.records();
+  assert.equal(records.find((item) => item.title === "sent").status, "sent");
+  assert.equal(
+    records.find((item) => item.title === "pending").status,
+    "skipped",
+  );
+});
+
+test("overlapping workers send once and recover an abandoned delivery lease", async (t) => {
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let now = 100_000,
+    sends = 0;
+  const options = {
+    now: () => now,
+    send: async () => {
+      sends++;
+      entered.resolve();
+      await resume.promise;
+    },
+  };
+  const f = fixture(t, options);
+  f.service.update(input());
+  f.service.enqueue("status", "once", "once", "text");
+  const otherStore = new Store(f.dir);
+  const other = new Notifications(otherStore, options);
+  try {
+    const sending = f.service.tick();
+    await entered.promise;
+    await other.tick();
+    assert.equal(sends, 1);
+    f.service.stop();
+    resume.resolve();
+    await sending;
+    await other.tick();
+    assert.equal(sends, 1);
+    now += 30_001;
+    await other.tick();
+    assert.equal(sends, 2);
+    assert.equal(other.records()[0].status, "sent");
+  } finally {
+    resume.resolve();
+    otherStore.close();
+  }
 });
 
 test("pending delivery survives service restart and sends no credentials in its message or public records", async (t) => {
@@ -294,7 +515,9 @@ test("traffic protection request failures notify with the default event selectio
               },
             }
           : { bundles: [{ bundleId: "micro", transferPerMonthInGb: 100 }] },
-      traffic: async () => ({
+      traffic: async (_target, range, now, utcOffsetMinutes) => ({
+        start: trafficRange(range, now, utcOffsetMinutes).start.toISOString(),
+        end: trafficRange(range, now, utcOffsetMinutes).end.toISOString(),
         totals: { combined: 96 * 1024 ** 3 },
         warnings: [],
       }),

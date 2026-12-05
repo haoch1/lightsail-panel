@@ -27,16 +27,17 @@ export class LaunchNetworkQueue {
     this.store = store;
     this.gateway = gateway;
     this.invalidate = invalidate;
-    this.busy = false;
     this.stopped = false;
     this.locks = new Set();
     this.stop = () => {
       this.stopped = true;
       clearInterval(this.timer);
+      store.onClose.delete(this.stop);
     };
     store.onClose.add(this.stop);
   }
   start() {
+    if (this.timer || this.stopped || this.draining) return;
     const run = () => {
       void this.tick().catch((e) => {
         if (!this.stopped)
@@ -47,10 +48,15 @@ export class LaunchNetworkQueue {
     this.timer.unref();
     run();
   }
+  drain() {
+    this.draining = true;
+    clearInterval(this.timer);
+    return this.running;
+  }
   save(job) {
     if (this.stopped) return;
     const previous = this.store.launchNetwork(job.id);
-    if (previous && previous.status !== "pending") return;
+    if (previous?.status !== "pending") return;
     this.store.saveLaunchNetwork(job);
   }
   view(job) {
@@ -78,6 +84,8 @@ export class LaunchNetworkQueue {
       .map((job) => this.view(job));
   }
   enqueue(input, result, auditId) {
+    if (!this.store.hasAccount(input.accountId))
+      throw error("AWS 账户不存在", 404);
     const job = {
       id: input.token,
       auditId,
@@ -111,11 +119,13 @@ export class LaunchNetworkQueue {
         };
       }),
     };
-    this.save(job);
+    this.store.saveLaunchNetwork(job);
     return this.view(job);
   }
   watch(input, result = {}, resource = "instances", auditId) {
     if (result?.unchanged) return;
+    if (!this.store.hasAccount(input.accountId))
+      throw error("AWS 账户不存在", 404);
     const name = input.id || input.name;
     const previous = this.store
       .launchNetworks({ pendingOnly: true })
@@ -191,7 +201,7 @@ export class LaunchNetworkQueue {
         },
       ],
     };
-    this.save(job);
+    this.store.saveLaunchNetwork(job);
     return this.view(job);
   }
   async run(input, resource, perform, auditId) {
@@ -325,6 +335,7 @@ export class LaunchNetworkQueue {
   async step(job, item) {
     if (
       this.stopped ||
+      this.draining ||
       ["done", "failed"].includes(item.stage) ||
       item.nextCheck > Date.now()
     )
@@ -403,7 +414,7 @@ export class LaunchNetworkQueue {
         } catch (e) {
           if (!missing(e)) throw e;
         }
-        if (this.stopped) return;
+        if (this.stopped || this.draining) return;
         if (ip?.attachedTo && ip.attachedTo !== item.name)
           throw error("静态 IP 已绑定其他实例，未修改该地址");
         if (ip) {
@@ -425,7 +436,7 @@ export class LaunchNetworkQueue {
           if (missing(e)) return;
           throw e;
         }
-        if (this.stopped) return;
+        if (this.stopped || this.draining) return;
         if (!ip) return;
         if (ip.attachedTo === item.name) item.stage = "done";
         else {
@@ -476,43 +487,44 @@ export class LaunchNetworkQueue {
     }
   }
   async tick() {
-    if (this.stopped || this.busy) return;
-    this.busy = true;
-    try {
-      const jobs = this.store.launchNetworks({ pendingOnly: true });
-      await mapLimit(jobs, 2, async (job) => {
-        const stages = job.instances.map((item) => item.stage).join(":");
-        await mapLimit(job.instances, 2, async (item) => {
-          try {
-            await this.step(job, item);
-          } catch (e) {
-            item.stage = "failed";
-            item.detail = scrubError(e);
-          }
-        });
-        if (
-          this.stopped ||
-          this.store.launchNetwork(job.id)?.status !== "pending"
-        )
-          return;
-        if (
-          job.instances.every((item) => ["done", "failed"].includes(item.stage))
-        ) {
-          job.status = job.instances.some((item) => item.stage === "failed")
-            ? "failed"
-            : "success";
-          job.completedAt = Date.now();
-          this.completeAudit(job);
-        }
-        if (
-          job.status !== "pending" ||
-          stages !== job.instances.map((item) => item.stage).join(":")
-        )
-          this.invalidate(job);
-        this.save(job);
+    if (!this.stopped && !this.draining && !this.running)
+      this.running = this.poll().finally(() => {
+        this.running = undefined;
       });
-    } finally {
-      this.busy = false;
-    }
+    return this.running;
+  }
+  async poll() {
+    const jobs = this.store.launchNetworks({ pendingOnly: true });
+    await mapLimit(jobs, 2, async (job) => {
+      const stages = job.instances.map((item) => item.stage).join(":");
+      await mapLimit(job.instances, 2, async (item) => {
+        try {
+          await this.step(job, item);
+        } catch (e) {
+          item.stage = "failed";
+          item.detail = scrubError(e);
+        }
+      });
+      if (
+        this.stopped ||
+        this.store.launchNetwork(job.id)?.status !== "pending"
+      )
+        return;
+      if (
+        job.instances.every((item) => ["done", "failed"].includes(item.stage))
+      ) {
+        job.status = job.instances.some((item) => item.stage === "failed")
+          ? "failed"
+          : "success";
+        job.completedAt = Date.now();
+        this.completeAudit(job);
+      }
+      this.save(job);
+      if (
+        job.status !== "pending" ||
+        stages !== job.instances.map((item) => item.stage).join(":")
+      )
+        this.invalidate(job);
+    });
   }
 }

@@ -7,6 +7,7 @@ type Props = Omit<InputHTMLAttributes<HTMLInputElement>, "type"> & {
   description?: ReactNode;
   pending?: boolean;
   indeterminate?: boolean;
+  bare?: boolean;
 };
 
 export function Checkbox({
@@ -14,6 +15,7 @@ export function Checkbox({
   description,
   pending = false,
   indeterminate = false,
+  bare = false,
   ...props
 }: Props) {
   const descriptionId = useId();
@@ -32,7 +34,7 @@ export function Checkbox({
       aria-describedby={description ? descriptionId : props["aria-describedby"]}
     />
   );
-  if (!children) return <label className="selection-box">{input}</label>;
+  if (!children) return bare ? input : <label className="selection-box">{input}</label>;
   const label = (
     <label className="check-label">
       {input}

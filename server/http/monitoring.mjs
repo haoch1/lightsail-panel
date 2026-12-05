@@ -3,13 +3,13 @@ import * as V from "../validation.mjs";
 import { scrubError } from "../aws/shared.mjs";
 export function registerMonitoring(
   app,
-  { store, gateway, read, trafficGuard },
+  { store, gateway, read, trafficGuard, track = (promise) => promise },
 ) {
   app.get("/api/traffic-limit", (req, res) => {
     const target = V.target.parse(req.query);
     res.json({ rule: trafficGuard.get(target) });
   });
-  app.post("/api/traffic-limit", async (req, res) => {
+  async function configure(req, res) {
     const input = V.trafficLimit.parse(req.body);
     try {
       res.json({ rule: await trafficGuard.configure(input) });
@@ -24,7 +24,8 @@ export function registerMonitoring(
       throw e;
     }
     if (input.enabled) trafficGuard.kick();
-  });
+  }
+  app.post("/api/traffic-limit", (req, res) => track(configure(req, res)));
   app.get("/api/traffic", async (req, res) => {
     const t = V.target.parse(req.query);
     const range = z

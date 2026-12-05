@@ -161,5 +161,8 @@ export interface TrafficLimitRule {
   checkedAt?: string;
   metricEnd?: string;
   lastStoppedAt?: string;
+  /** UTC billing month (YYYY-MM), set only after a confirmed protective stop. */
+  autoStoppedMonth?: string;
+  lastStartedAt?: string;
   detail?: string;
 }

@@ -24,6 +24,7 @@ export function useResourceUpdates(enabled: boolean, demo: boolean) {
       busy = false,
       requested = false;
     let timer: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
     let seen: Record<string, string> = {};
     try {
       const saved = JSON.parse(
@@ -47,6 +48,9 @@ export function useResourceUpdates(enabled: boolean, demo: boolean) {
       try {
         const result = await api<{ items: LaunchNetworkJob[] }>(
           "/launch/network",
+          undefined,
+          undefined,
+          { signal: controller.signal },
         );
         if (!live) return;
         jobs = result.items;
@@ -192,6 +196,7 @@ export function useResourceUpdates(enabled: boolean, demo: boolean) {
     void load();
     return () => {
       live = false;
+      controller.abort();
       clearTimeout(timer);
       clearInterval(fallback);
       clearTimeout(snapshotTimer);

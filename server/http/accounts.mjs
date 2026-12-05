@@ -1,5 +1,8 @@
 import * as V from "../validation.mjs";
-export function registerAccounts(app, { store, gateway, audited }) {
+export function registerAccounts(
+  app,
+  { store, gateway, audited, accountsChanged = () => {} },
+) {
   app.get("/api/accounts", (_req, res) =>
     res.json({ items: store.accounts() }),
   );
@@ -17,7 +20,7 @@ export function registerAccounts(app, { store, gateway, audited }) {
         addedAt: new Date().toISOString(),
       };
       const account = store.saveAccount(meta, v);
-      gateway.invalidate();
+      accountsChanged(account.id);
       return account;
     });
     res.status(201).json(saved);
@@ -39,7 +42,8 @@ export function registerAccounts(app, { store, gateway, audited }) {
       account.id,
       () => {
         store.deleteAccount(account.id);
-        gateway.invalidate();
+        gateway.invalidate(account.id);
+        accountsChanged(account.id);
         return { ok: true };
       },
     );

@@ -14,14 +14,19 @@ export function Field({
   children: ReactNode;
 }) {
   const id = useId();
-  const native =
+  const acceptsFieldProps =
     isValidElement(children) &&
     ((typeof children.type === "string" &&
       ["input", "select", "textarea"].includes(children.type)) ||
       children.type === Select ||
       children.type === Input ||
-      children.type === TimePicker);
-  const control = native
+      children.type === TimePicker ||
+      (typeof children.type === "function" &&
+        "acceptsFieldProps" in children.type &&
+        Boolean(
+          (children.type as { acceptsFieldProps?: boolean }).acceptsFieldProps,
+        )));
+  const control = acceptsFieldProps
     ? cloneElement(
         children as React.ReactElement<{
           id?: string;
@@ -40,7 +45,7 @@ export function Field({
     : children;
   return (
     <div className="field">
-      <label htmlFor={native ? id : undefined}>{label}</label>
+      <label htmlFor={acceptsFieldProps ? id : undefined}>{label}</label>
       {control}
       {help && <small id={id + "-help"}>{help}</small>}
     </div>

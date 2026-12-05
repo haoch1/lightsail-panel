@@ -1,5 +1,5 @@
 import { aggregateTraffic, trafficRange } from "../../shared/traffic.mjs";
-import { scrubError } from "./shared.mjs";
+import { mapLimit, scrubError } from "./shared.mjs";
 
 export async function traffic(
   gateway,
@@ -10,31 +10,34 @@ export async function traffic(
 ) {
   const account = gateway.store.account(t.accountId);
   const window = trafficRange(range, now, utcOffsetMinutes);
-  // Hourly history stays below 744 points per request; the current hour uses
-  // native five-minute metrics, with disjoint windows to avoid double counting.
-  const hour = new Date(Math.floor(window.end.getTime() / 3600000) * 3600000);
-  const firstHour = new Date(
-    Math.ceil(window.start.getTime() / 3600000) * 3600000,
-  );
-  const windows = [
-    {
-      start: window.start,
-      end: new Date(Math.min(firstHour.getTime(), hour.getTime())),
-      period: 300,
-    },
-    { start: firstHour, end: hour, period: 3600 },
-    {
-      start: new Date(Math.max(window.start.getTime(), hour.getTime())),
-      end: window.end,
-      period: 300,
-    },
-  ].filter((w) => w.start < w.end);
+  // A UTC hour can straddle local midnight in a half/quarter-hour timezone.
+  // Group history on a boundary shared by the reporting days and AWS samples.
+  const start = window.start.getTime(),
+    end = window.end.getTime();
+  const period =
+    end - start <= 86_400_000
+      ? 3600
+      : [3600, 1800, 900].find(
+          (seconds) => (utcOffsetMinutes * 60) % seconds === 0,
+        ) || 300;
+  const step = period * 1000;
+  const first = Math.ceil(start / step) * step;
+  const last = Math.floor(end / step) * step;
+  const windows = [];
+  function add(from, to, period) {
+    if (from < to)
+      windows.push({ start: new Date(from), end: new Date(to), period });
+  }
+  add(start, Math.min(first, last), 300);
+  for (let from = first; from < last; from += 744 * step)
+    add(from, Math.min(last, from + 744 * step), period);
+  add(Math.max(start, last), end, 300);
   const warnings = [];
   const series = await Promise.all(
     ["NetworkIn", "NetworkOut"].map(async (metricName) => {
-      const results = await Promise.allSettled(
-        windows.map((w) =>
-          gateway.send(
+      const pages = await mapLimit(windows, 3, async (w) => {
+        try {
+          const result = await gateway.send(
             account,
             "lightsail",
             t.region,
@@ -48,27 +51,20 @@ export async function traffic(
               statistics: ["Sum"],
               unit: "Bytes",
             },
-          ),
-        ),
-      );
-      const points = [];
-      results.forEach((result, index) => {
-        if (result.status === "rejected")
+          );
+          return (result.metricData || []).filter((point) => {
+            const at = new Date(point.timestamp);
+            return at >= w.start && at < w.end;
+          });
+        } catch (e) {
           warnings.push(
             (metricName === "NetworkIn" ? "入站查询失败: " : "出站查询失败: ") +
-              scrubError(result.reason),
+              scrubError(e),
           );
-        else {
-          const w = windows[index];
-          points.push(
-            ...(result.value.metricData || []).filter((p) => {
-              const at = new Date(p.timestamp);
-              return at >= w.start && at < w.end;
-            }),
-          );
+          return [];
         }
       });
-      return points;
+      return pages.flat();
     }),
   );
   return {

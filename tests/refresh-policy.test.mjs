@@ -64,6 +64,28 @@ test("regional failures are also cached, with manual retries bypassing their dea
   assert.equal(calls, 2);
 });
 
+test("a full read cache preserves shared in-flight requests and refreshes in place", async () => {
+  const cache = new ReadCache();
+  const gate = Promise.withResolvers();
+  const reading = cache.load("busy", () => gate.promise);
+  for (let n = 0; n < 4999; n++)
+    cache.entries.set("other" + n, { pending: false });
+  await cache.load("other1", () => ({}), true);
+  assert.equal(cache.entries.size, 5000);
+  await cache.load("new", () => ({}));
+  assert.equal(
+    cache.load("busy", () => assert.fail()),
+    reading,
+  );
+  gate.resolve({});
+  await reading;
+  for (const entry of cache.entries.values()) entry.pending = true;
+  await assert.rejects(
+    cache.load("overflow", () => assert.fail()),
+    { status: 503 },
+  );
+});
+
 test("browser reloads restore the same session without extending the server deadline or persisting keys", async () => {
   let now = 1000,
     calls = 0;

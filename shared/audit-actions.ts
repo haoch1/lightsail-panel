@@ -26,6 +26,7 @@ const labels: Record<string, string> = {
   "ssh-connect": "SSH 终端",
   "traffic-limit": "设置自动关机",
   "traffic-auto-stop": "执行自动关机",
+  "traffic-auto-start": "流量恢复自动开机",
   "traffic-auto-stop-check": "检查自动关机规则",
   "notification-settings": "设置 Telegram 通知",
   "notification-sent": "发送 Telegram 通知",
@@ -66,6 +67,7 @@ const successDetails: Record<string, string> = {
   "ssh-connect": "SSH 连接已建立",
   "traffic-limit": "自动关机规则已保存",
   "traffic-auto-stop": "自动关机操作完成",
+  "traffic-auto-start": "新计费月实例启动已确认",
   "traffic-auto-stop-check": "自动关机规则检查完成",
 };
 

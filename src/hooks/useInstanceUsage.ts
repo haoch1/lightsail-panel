@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Catalog, Instance, TrafficData } from "../../shared/types";
 import { api } from "../lib/api";
 import { resourceCache } from "../lib/resource-cache";
@@ -41,36 +41,80 @@ export function useInstanceUsage(instances: Instance[]) {
   );
   const offset = -new Date().getTimezoneOffset();
   const month = new Date().getFullYear() + ":" + new Date().getMonth();
-  const paths = new Set(
-    instances.flatMap((i) => [pricePath(i), monthlyTrafficPath(i, offset)]),
+  const paths = useMemo(
+    () =>
+      new Set(
+        instances.flatMap((i) => [pricePath(i), monthlyTrafficPath(i, offset)]),
+      ),
+    // rowsKey captures all fields that derive pricePath and monthlyTrafficPath.
+    [rowsKey, offset],
   );
+
+  // Drop usage entries for instances that are no longer in the active scope.
+  useEffect(() => {
+    const activeKeys = new Set(instances.map(instanceKey));
+    setValues((current) => {
+      let pruned = false;
+      for (const key of Object.keys(current)) {
+        if (!activeKeys.has(key)) {
+          pruned = true;
+          break;
+        }
+      }
+      if (!pruned) return current;
+      const next: Record<string, InstanceUsage> = {};
+      for (const key of activeKeys) {
+        if (current[key]) next[key] = current[key];
+      }
+      return next;
+    });
+  }, [rowsKey]);
+
   useEffect(() => {
     const updated = (event: Event) => {
-      if (
-        [...paths].some((path) =>
-          matchesUpdate(path, (event as CustomEvent).detail),
-        )
-      )
-        revise((r) => ({ version: r.version + 1, manual: false }));
+      for (const path of paths) {
+        if (matchesUpdate(path, (event as CustomEvent).detail)) {
+          revise((r) => ({ version: r.version + 1, manual: false }));
+          break;
+        }
+      }
     };
     window.addEventListener("panel:resources-updated", updated);
     return () => window.removeEventListener("panel:resources-updated", updated);
-  }, [rowsKey, offset]);
+  }, [paths]);
+
   useAutoRefresh(
     () => revise((r) => ({ version: r.version + 1, manual: false })),
     resourceCache.nextExpiry((key) => paths.has(key)),
   );
+
   useEffect(() => {
     let active = true;
     const force = revision.manual && previousVersion.current !== version;
     previousVersion.current = version;
-    const publish = (key: string, value: InstanceUsage) => {
-      if (active)
-        setValues((current) => ({
-          ...current,
-          [key]: { ...current[key], ...value },
-        }));
+    const pending = new Map<string, InstanceUsage>();
+    let frame: number | null = null;
+    const flush = () => {
+      frame = null;
+      if (!active || !pending.size) return;
+      const batch = Array.from(pending.entries());
+      pending.clear();
+      setValues((current) => {
+        const next = { ...current };
+        for (const [key, value] of batch) {
+          next[key] = { ...next[key], ...value };
+        }
+        return next;
+      });
     };
+    const publish = (key: string, value: InstanceUsage) => {
+      if (!active) return;
+      pending.set(key, { ...pending.get(key), ...value });
+      if (frame === null) {
+        frame = requestAnimationFrame(flush);
+      }
+    };
+
     const catalogs = new Map<string, Promise<Pick<Catalog, "types">>>();
     for (const i of instances) {
       const key = instanceKey(i);
@@ -129,9 +173,12 @@ export function useInstanceUsage(instances: Instance[]) {
     }
     return () => {
       active = false;
+      if (frame !== null) cancelAnimationFrame(frame);
+      pending.clear();
     };
   }, [rowsKey, version, offset, month]);
-  const displayed = { ...values };
+
+  const displayed: Record<string, InstanceUsage> = { ...values };
   for (const instance of instances) {
     const key = instanceKey(instance);
     if (displayed[key]?.trafficPeriod && displayed[key].trafficPeriod !== month)
